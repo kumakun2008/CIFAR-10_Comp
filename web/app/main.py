@@ -17,6 +17,7 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from pydantic import BaseModel, Field
 
 from .analyzer import run_gemini_analysis
+from .log_parser import is_safe_webhook_url, parse_live_telemetry, send_recovery_webhook
 from .mcp import handle_mcp_request
 from .store import ALLOWED_COMMAND_ACTIONS, ArtifactStore, create_store_from_env
 
@@ -94,6 +95,21 @@ class ConfigUpdateRequest(BaseModel):
     auto_steps_executed: int | None = Field(default=None, ge=0)
     poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
     status_interval_sec: int | None = Field(default=None, ge=15, le=600)
+    auto_recover_enabled: bool | None = None
+    max_auto_recoveries: int | None = Field(default=None, ge=0, le=20)
+    auto_recoveries_executed: int | None = Field(default=None, ge=0)
+    stale_threshold_sec: int | None = Field(default=None, ge=60, le=1800)
+    recovery_cooldown_sec: int | None = Field(default=None, ge=60, le=1800)
+    recovery_webhook_url: str | None = None
+
+
+class WatchdogCheckRequest(BaseModel):
+    auto_enqueue: bool = Field(default=False, description='Automatically queue safe resume command if stalled/stopped')
+    source: str = Field(default='web', description='Originating client label (web, muse, watchdog)')
+
+
+class WebhookTestRequest(BaseModel):
+    webhook_url: str = Field(default='', description='Optional webhook URL override; falls back to saved config')
 
 
 # ==============================================================================
@@ -133,11 +149,24 @@ def serve_js():
 @app.get('/api/status', dependencies=[Depends(require_auth)], tags=['monitoring'])
 def api_status(store: ArtifactStore = Depends(get_store)) -> dict[str, Any]:
     bundle = store.get_all_metrics_bundle()
+    cfg = store.get_config()
+    commands = store.list_commands(limit=15)
+    latest_alert = store.read_json('control/alerts/latest_alert.json')
+    telemetry = parse_live_telemetry(
+        bundle['live_status'],
+        bundle['train_status'],
+        bundle['log_tail'],
+        commands=commands,
+        stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+        recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+    )
     return {
         'live_status': bundle['live_status'],
         'train_status': bundle['train_status'],
-        'config': store.get_config(),
+        'config': cfg,
         'log_tail': bundle['log_tail'],
+        'telemetry': telemetry,
+        'latest_alert': latest_alert,
     }
 
 
@@ -231,7 +260,89 @@ def api_update_config(
     store: ArtifactStore = Depends(get_store),
 ) -> dict[str, Any]:
     patch = body.model_dump(exclude_none=True)
+    wh = str(patch.get('recovery_webhook_url', '') or '').strip()
+    if wh:
+        ok, reason = is_safe_webhook_url(wh)
+        if not ok:
+            raise HTTPException(status_code=400, detail=f'Invalid recovery_webhook_url: {reason}')
     return store.update_config(patch)
+
+
+@app.post('/api/watchdog/check', dependencies=[Depends(require_auth)], tags=['control'])
+def api_watchdog_check(
+    body: WatchdogCheckRequest | None = None,
+    store: ArtifactStore = Depends(get_store),
+) -> dict[str, Any]:
+    req = body or WatchdogCheckRequest()
+    bundle = store.get_all_metrics_bundle()
+    cfg = store.get_config()
+    commands = store.list_commands(limit=15)
+    telemetry = parse_live_telemetry(
+        bundle['live_status'],
+        bundle['train_status'],
+        bundle['log_tail'],
+        commands=commands,
+        stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+        recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+    )
+    enqueued_command = None
+    if (
+        req.auto_enqueue
+        and telemetry['needs_recovery']
+        and telemetry['can_auto_recover']
+        and telemetry.get('recommended_command')
+    ):
+        rec = telemetry['recommended_command']
+        enqueued_command = store.enqueue_command(
+            action=rec['action'],
+            params=rec['params'],
+            source=(req.source or 'watchdog').strip() or 'watchdog',
+        )
+    return {
+        'telemetry': telemetry,
+        'enqueued_command': enqueued_command,
+    }
+
+
+@app.post('/api/watchdog/test-webhook', dependencies=[Depends(require_auth)], tags=['control'])
+def api_watchdog_test_webhook(
+    body: WebhookTestRequest | None = None,
+    store: ArtifactStore = Depends(get_store),
+) -> dict[str, Any]:
+    cfg = store.get_config()
+    target_url = ((body.webhook_url if body else '') or cfg.get('recovery_webhook_url') or '').strip()
+    if not target_url:
+        raise HTTPException(status_code=400, detail='No recovery_webhook_url provided or configured')
+    safe_ok, safe_reason = is_safe_webhook_url(target_url)
+    if not safe_ok:
+        raise HTTPException(status_code=400, detail=safe_reason)
+
+    bundle = store.get_all_metrics_bundle()
+    commands = store.list_commands(limit=10)
+    telemetry = parse_live_telemetry(
+        bundle['live_status'],
+        bundle['train_status'],
+        bundle['log_tail'],
+        commands=commands,
+        stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+        recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+    )
+    msg = (
+        f"[CIFAR-10 Cloud Hub] Webhook テスト送信\n"
+        f"現在状態: {telemetry['health_label']} / {telemetry['activity_label']}\n"
+        f"最終更新: {telemetry['last_heartbeat_utc'] or '-'} ({telemetry['stale_age_label']})"
+    )
+    sent_ok, detail = send_recovery_webhook(target_url, {
+        'event': 'test_webhook',
+        'content': msg,
+        'text': msg,
+        'telemetry': {
+            'health_state': telemetry['health_state'],
+            'activity_label': telemetry['activity_label'],
+            'last_heartbeat_utc': telemetry['last_heartbeat_utc'],
+        },
+    })
+    return {'ok': sent_ok, 'detail': detail}
 
 
 # ==============================================================================

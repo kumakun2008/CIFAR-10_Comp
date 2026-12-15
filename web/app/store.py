@@ -18,6 +18,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'auto_steps_executed': 0,
     'poll_interval_sec': 15,
     'status_interval_sec': 60,
+    'auto_recover_enabled': False,
+    'max_auto_recoveries': 5,
+    'auto_recoveries_executed': 0,
+    'stale_threshold_sec': 240,
+    'recovery_cooldown_sec': 180,
+    'recovery_webhook_url': '',
 }
 
 ALLOWED_COMMAND_ACTIONS = frozenset({
@@ -212,6 +218,18 @@ class ArtifactStore:
             cfg['poll_interval_sec'] = max(5, min(300, int(patch['poll_interval_sec'])))
         if 'status_interval_sec' in patch:
             cfg['status_interval_sec'] = max(15, min(600, int(patch['status_interval_sec'])))
+        if 'auto_recover_enabled' in patch:
+            cfg['auto_recover_enabled'] = bool(patch['auto_recover_enabled'])
+        if 'max_auto_recoveries' in patch:
+            cfg['max_auto_recoveries'] = max(0, min(20, int(patch['max_auto_recoveries'])))
+        if 'auto_recoveries_executed' in patch:
+            cfg['auto_recoveries_executed'] = max(0, int(patch['auto_recoveries_executed']))
+        if 'stale_threshold_sec' in patch:
+            cfg['stale_threshold_sec'] = max(60, min(1800, int(patch['stale_threshold_sec'])))
+        if 'recovery_cooldown_sec' in patch:
+            cfg['recovery_cooldown_sec'] = max(60, min(1800, int(patch['recovery_cooldown_sec'])))
+        if 'recovery_webhook_url' in patch:
+            cfg['recovery_webhook_url'] = str(patch['recovery_webhook_url'] or '').strip()
         cfg['updated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.write_json('control/config.json', cfg)
         return cfg

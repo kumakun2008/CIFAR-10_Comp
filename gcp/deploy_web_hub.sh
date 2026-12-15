@@ -21,9 +21,28 @@ if [[ -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
+PRESERVED_KEY=0
 if [[ -z "${DASHBOARD_API_KEY}" ]]; then
-  DASHBOARD_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  GENERATED_KEY=1
+  EXISTING_KEY="$(
+    gcloud run services describe "${SERVICE_NAME}" \
+      --project="${PROJECT_ID}" \
+      --region="${REGION}" \
+      --format='json' 2>/dev/null \
+    | python3 -c "import sys, json
+s = sys.stdin.read().strip()
+d = json.loads(s) if s else {}
+c = (d.get('spec', {}).get('template', {}).get('spec', {}).get('containers') or d.get('template', {}).get('containers') or [{}])[0]
+envs = c.get('env') or []
+print(next((e.get('value', '') for e in envs if e.get('name') == 'DASHBOARD_API_KEY' and e.get('value')), ''))" 2>/dev/null || true
+  )"
+  if [[ -n "${EXISTING_KEY}" ]]; then
+    DASHBOARD_API_KEY="${EXISTING_KEY}"
+    GENERATED_KEY=0
+    PRESERVED_KEY=1
+  else
+    DASHBOARD_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    GENERATED_KEY=1
+  fi
 else
   GENERATED_KEY=0
 fi
@@ -33,8 +52,9 @@ echo "  Project       : ${PROJECT_ID}"
 echo "  Region        : ${REGION}"
 echo "  Service       : ${SERVICE_NAME}"
 echo "  GCS_BUCKET    : ${GCS_BUCKET}"
+echo "  API_KEY_MODE  : $(if [[ "${PRESERVED_KEY}" == "1" ]]; then echo 'preserved from existing service'; elif [[ "${GENERATED_KEY}" == "1" ]]; then echo 'newly generated'; else echo 'provided via env'; fi)"
 echo "  GEMINI_MODEL  : ${GEMINI_MODEL}"
-echo "  GEMINI_API_KEY: $(if [[ -n "${GEMINI_API_KEY}" ]]; then echo 'configured'; else echo 'not set (deterministic analyzer mode)'; fi)"
+echo "  GEMINI_API_KEY: $(if [[ -n "${GEMINI_API_KEY}" ]]; then echo 'configured'; else echo 'not set'; fi)"
 echo ""
 
 echo "[1/4] Enabling Cloud Run & Cloud Build APIs (if needed)..."
@@ -109,6 +129,12 @@ if gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
   --role="roles/run.invoker" \
   --quiet >/dev/null 2>&1; then
   PUBLIC_ACCESS=1
+elif gcloud run services update "${SERVICE_NAME}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --no-invoker-iam-check \
+  --quiet >/dev/null 2>&1; then
+  PUBLIC_ACCESS=2
 fi
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
@@ -123,12 +149,16 @@ echo "  MCP Endpoint   : ${SERVICE_URL}/mcp"
 if [[ "${GENERATED_KEY}" == "1" ]]; then
   echo "  API Key (NEW)  : ${DASHBOARD_API_KEY}"
   echo "  ※ 画面を開いたら上部の API Key 入力欄に上記キーを貼り付けてください。"
+elif [[ "${PRESERVED_KEY}" == "1" ]]; then
+  echo "  API Key        : (既存の DASHBOARD_API_KEY を維持しました · Muse設定変更不要)"
 else
   echo "  API Key        : (指定された DASHBOARD_API_KEY を使用)"
 fi
 echo ""
 if [[ "${PUBLIC_ACCESS}" == "1" ]]; then
   echo "  Access Mode    : Public HTTPS (protected by DASHBOARD_API_KEY)"
+elif [[ "${PUBLIC_ACCESS}" == "2" ]]; then
+  echo "  Access Mode    : Public HTTPS via --no-invoker-iam-check (protected by DASHBOARD_API_KEY)"
 else
   echo "  [Note] 組織ポリシー (iam.allowedPolicyMemberDomains) により allUsers 公開が制限されています。"
   echo "  次のいずれかで安全にアクセスできます:"

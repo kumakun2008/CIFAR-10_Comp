@@ -12,6 +12,7 @@ import os
 from typing import Any
 
 from .analyzer import run_gemini_analysis
+from .log_parser import is_safe_webhook_url, parse_live_telemetry
 from .store import ALLOWED_COMMAND_ACTIONS, ArtifactStore
 
 SUPPORTED_PROTOCOL_VERSIONS = ('2025-03-26', '2024-11-05')
@@ -130,6 +131,43 @@ MCP_TOOLS: list[dict[str, Any]] = [
             'additionalProperties': False,
         },
     },
+    {
+        'name': 'check_and_recover',
+        'description': (
+            'Inspect live GPU heartbeat, parsed train.log progress, and stall/disconnect state. '
+            'When auto_enqueue=true and training dropped/errored (not stopped by user), '
+            'safely enqueues a resume command with force_retrain=false from saved checkpoints.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'auto_enqueue': {
+                    'type': 'boolean',
+                    'description': 'If true and training needs recovery outside cooldown, enqueue resume command as source=muse.',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'update_watchdog_config',
+        'description': (
+            'Configure automatic stall detection and recovery Watchdog settings on the GCP daemon '
+            '(auto_recover_enabled, max_auto_recoveries, stale_threshold_sec, recovery_cooldown_sec, recovery_webhook_url).'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'auto_recover_enabled': {'type': 'boolean'},
+                'max_auto_recoveries': {'type': 'integer', 'minimum': 0, 'maximum': 20},
+                'auto_recoveries_executed': {'type': 'integer', 'minimum': 0},
+                'stale_threshold_sec': {'type': 'integer', 'minimum': 60, 'maximum': 1800},
+                'recovery_cooldown_sec': {'type': 'integer', 'minimum': 60, 'maximum': 1800},
+                'recovery_webhook_url': {'type': 'string'},
+            },
+            'additionalProperties': False,
+        },
+    },
 ]
 
 
@@ -156,10 +194,23 @@ def _err_result(message: str) -> dict[str, Any]:
 def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict[str, Any]:
     if name == 'get_training_status':
         bundle = store.get_all_metrics_bundle()
+        cfg = store.get_config()
+        commands = store.list_commands(limit=15)
+        latest_alert = store.read_json('control/alerts/latest_alert.json')
+        telemetry = parse_live_telemetry(
+            bundle['live_status'],
+            bundle['train_status'],
+            bundle['log_tail'],
+            commands=commands,
+            stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+            recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+        )
         return _ok_result({
             'live_status': bundle['live_status'],
             'train_status': bundle['train_status'],
-            'config': store.get_config(),
+            'config': cfg,
+            'telemetry': telemetry,
+            'latest_alert': latest_alert,
             'log_tail': bundle['log_tail'][-20:],
         })
 
@@ -212,6 +263,50 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             patch['auto_loop_enabled'] = bool(args['auto_loop_enabled'])
         if 'max_auto_steps' in args:
             patch['max_auto_steps'] = int(args['max_auto_steps'])
+        updated = store.update_config(patch)
+        return _ok_result(updated)
+
+    if name == 'check_and_recover':
+        bundle = store.get_all_metrics_bundle()
+        cfg = store.get_config()
+        commands = store.list_commands(limit=15)
+        telemetry = parse_live_telemetry(
+            bundle['live_status'],
+            bundle['train_status'],
+            bundle['log_tail'],
+            commands=commands,
+            stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+            recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+        )
+        enqueued_command = None
+        auto_enqueue = bool(args.get('auto_enqueue', False))
+        if (
+            auto_enqueue
+            and telemetry['needs_recovery']
+            and telemetry['can_auto_recover']
+            and telemetry.get('recommended_command')
+        ):
+            rec = telemetry['recommended_command']
+            enqueued_command = store.enqueue_command(
+                action=rec['action'],
+                params=rec['params'],
+                source='muse',
+            )
+        return _ok_result({
+            'telemetry': telemetry,
+            'enqueued_command': enqueued_command,
+        })
+
+    if name == 'update_watchdog_config':
+        patch = {}
+        for key in ('auto_recover_enabled', 'max_auto_recoveries', 'auto_recoveries_executed', 'stale_threshold_sec', 'recovery_cooldown_sec', 'recovery_webhook_url'):
+            if key in args and args[key] is not None:
+                patch[key] = args[key]
+        wh = str(patch.get('recovery_webhook_url', '') or '').strip()
+        if wh:
+            ok, reason = is_safe_webhook_url(wh)
+            if not ok:
+                return _err_result(f'Invalid recovery_webhook_url: {reason}')
         updated = store.update_config(patch)
         return _ok_result(updated)
 

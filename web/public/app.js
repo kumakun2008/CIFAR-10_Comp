@@ -2,21 +2,25 @@
   'use strict';
 
   const STORAGE_KEY = 'cifar10_cloud_api_key';
+  const TAB_STORAGE_KEY = 'cifar10_cloud_active_tab';
+  const REFRESH_INTERVAL_MS = 15000;
+
   const MODEL_META = [
     { key: 'dinov2', shortName: 'DINOv2-L', alias: 'dinov2_large_336', color: '#1d4ed8' },
-    { key: 'eva02', shortName: 'EVA-02-L', alias: 'eva02_large_336', color: '#0f766e' },
-    { key: 'siglip2', shortName: 'SigLIP2-SO400M', alias: 'siglip2_so400m_336', color: '#c2410c' },
+    { key: 'eva02', shortName: 'EVA-02-L', alias: 'eva02_large_336', color: '#047857' },
+    { key: 'siglip2', shortName: 'SigLIP2-SO400M', alias: 'siglip2_so400m_336', color: '#b45309' },
     { key: 'convnext', shortName: 'ConvNeXt-L', alias: 'convnext_large_336', color: '#52525b' },
   ];
 
   const state = {
     apiKey: localStorage.getItem(STORAGE_KEY) || '',
     authRequired: false,
+    activeTab: localStorage.getItem(TAB_STORAGE_KEY) || 'live',
     chartMetric: 'acc',
+    detailPane: 'models',
     lastMetrics: null,
     lastStatus: null,
-    lastAnalysis: null,
-    plotBlobUrls: [],
+    plotBlobMap: new Map(),
     refreshTimer: null,
   };
 
@@ -32,11 +36,17 @@
   }
 
   function escapeHtml(str) {
-    return String(str)
+    return String(str ?? '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function setConnStatus(text, cls = '') {
+    const el = $('connection-state');
+    el.textContent = text;
+    el.className = `conn-pill mono ${cls}`.trim();
   }
 
   async function apiFetch(path, options = {}) {
@@ -64,99 +74,267 @@
     return resp;
   }
 
-  function setConnStatus(text, cls = '') {
-    const el = $('connection-state');
-    el.textContent = text;
-    el.className = `status-text ${cls}`.trim();
+  function switchTab(tabName) {
+    const target = tabName === 'results' ? 'results' : 'live';
+    state.activeTab = target;
+    localStorage.setItem(TAB_STORAGE_KEY, target);
+
+    $('tab-btn-live').classList.toggle('active', target === 'live');
+    $('tab-btn-live').setAttribute('aria-selected', String(target === 'live'));
+    $('tab-btn-results').classList.toggle('active', target === 'results');
+    $('tab-btn-results').setAttribute('aria-selected', String(target === 'results'));
+
+    $('panel-live').classList.toggle('active', target === 'live');
+    $('panel-results').classList.toggle('active', target === 'results');
+
+    if (target === 'results' && state.lastMetrics) {
+      renderEpochChart(state.lastMetrics);
+    }
   }
 
-  function renderSimpleMarkdown(md) {
-    if (!md) return '<p class="muted">レポートがありません。</p>';
-    const lines = String(md).split('\n');
-    const html = [];
-    let inList = false;
-    let inCode = false;
-    let inTable = false;
+  function formatUtcToJstShort(utcStr) {
+    if (!utcStr) return '-';
+    const raw = String(utcStr).trim();
+    const iso = raw.includes('T')
+      ? (raw.endsWith('Z') || /[+-]\d\d:\d\d$/.test(raw) ? raw : `${raw}Z`)
+      : `${raw.replace(' ', 'T')}Z`;
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return raw;
+    return dt.toLocaleTimeString('ja-JP', {
+      hour12: false,
+      timeZone: 'Asia/Tokyo',
+    }) + ' JST';
+  }
 
-    const flushList = () => {
-      if (inList) { html.push('</ul>'); inList = false; }
+  function statusTag(txt) {
+    const s = String(txt || '未着手');
+    let cls = '';
+    if (s.includes('完了')) cls = 'ok';
+    else if (s.includes('学習中') || s.includes('epoch')) cls = 'run';
+    else if (s.includes('fail') || s.includes('error')) cls = 'err';
+    return `<span class="tag ${cls}" title="${escapeHtml(s)}">${escapeHtml(s)}</span>`;
+  }
+
+  function renderLiveHero(statusData, metricsData) {
+    const live = statusData.live_status || {};
+    const ts = statusData.train_status || live.train_status || {};
+    const tel = statusData.telemetry || {};
+    const parsed = tel.parsed_log || {};
+    const gpu = tel.gpu || {};
+
+    const healthState = tel.health_state || (live.running ? 'RUNNING' : 'IDLE');
+    const stateClsMap = {
+      RUNNING: 'running',
+      STALE_DISCONNECTED: 'stale',
+      STOPPED_ERROR: 'error',
+      COMPLETED: 'completed',
+      IDLE: 'idle',
     };
-    const flushTable = () => {
-      if (inTable) { html.push('</tbody></table>'); inTable = false; }
-    };
+    const cls = stateClsMap[healthState] || 'idle';
 
-    const inlineFmt = (txt) => {
-      let s = escapeHtml(txt);
-      s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
-      s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      return s;
-    };
+    $('live-hero').className = `sheet hero-card state-${cls}`;
+    $('hero-state-badge').className = `health-badge ${cls}`;
+    $('hero-state-label').textContent = tel.health_label || healthState;
+    $('hero-activity').textContent = tel.activity_label || ts.phase || '待機中';
 
-    for (let i = 0; i < lines.length; i++) {
-      const ln = lines[i];
-      if (ln.trim().startsWith('```')) {
-        flushList();
-        flushTable();
-        if (!inCode) {
-          html.push('<pre class="log-box mono">');
-          inCode = true;
-        } else {
-          html.push('</pre>');
-          inCode = false;
-        }
-        continue;
-      }
-      if (inCode) {
-        html.push(escapeHtml(ln) + '\n');
-        continue;
-      }
+    const hbStr = formatUtcToJstShort(tel.last_heartbeat_utc || live.timestamp || ts.updated_at);
+    const ageLabel = tel.stale_age_label && tel.stale_age_label !== '-' ? ` (${tel.stale_age_label})` : '';
+    $('hero-heartbeat').textContent = `最終同期: ${hbStr}${ageLabel}`;
+    $('hero-pid').textContent = `PID: ${ts.pid ?? live.pid ?? '-'}`;
 
-      const trimmed = ln.trim();
-      if (!trimmed) {
-        flushList();
-        flushTable();
-        continue;
-      }
+    // GPU Gauges
+    const util = typeof gpu.util_pct === 'number' ? Math.max(0, Math.min(100, gpu.util_pct)) : null;
+    $('gauge-gpu-bar').style.width = util !== null ? `${util}%` : '0%';
+    $('gauge-gpu-val').textContent = util !== null ? `${util.toFixed(0)}%` : '--%';
 
-      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-        flushList();
-        const cells = trimmed.slice(1, -1).split('|').map((c) => c.trim());
-        if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
-        if (!inTable) {
-          html.push('<table><thead><tr>' + cells.map((c) => `<th>${inlineFmt(c)}</th>`).join('') + '</tr></thead><tbody>');
-          inTable = true;
-        } else {
-          html.push('<tr>' + cells.map((c) => `<td>${inlineFmt(c)}</td>`).join('') + '</tr>');
-        }
-        continue;
-      }
-      flushTable();
+    const vramPct = typeof gpu.vram_pct === 'number' ? Math.max(0, Math.min(100, gpu.vram_pct)) : null;
+    $('gauge-vram-bar').style.width = vramPct !== null ? `${vramPct}%` : '0%';
+    $('gauge-vram-val').textContent = (gpu.vram_used_gb != null && gpu.vram_total_gb != null)
+      ? `${gpu.vram_used_gb}/${gpu.vram_total_gb}G`
+      : '-- / --G';
 
-      if (trimmed.startsWith('### ')) {
-        flushList();
-        html.push(`<h3>${inlineFmt(trimmed.slice(4))}</h3>`);
-      } else if (trimmed.startsWith('## ')) {
-        flushList();
-        html.push(`<h2>${inlineFmt(trimmed.slice(3))}</h2>`);
-      } else if (trimmed.startsWith('# ')) {
-        flushList();
-        html.push(`<h1>${inlineFmt(trimmed.slice(2))}</h1>`);
-      } else if (/^[-*]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
-        if (!inList) {
-          html.push('<ul>');
-          inList = true;
-        }
-        const content = trimmed.replace(/^([-*]|\d+\.)\s+/, '');
-        html.push(`<li>${inlineFmt(content)}</li>`);
-      } else {
-        flushList();
-        html.push(`<p>${inlineFmt(trimmed)}</p>`);
-      }
+    const temp = typeof gpu.temp_c === 'number' ? gpu.temp_c : null;
+    const tempPct = temp !== null ? Math.max(0, Math.min(100, (temp / 90) * 100)) : 0;
+    $('gauge-temp-bar').style.width = `${tempPct}%`;
+    $('gauge-temp-val').textContent = temp !== null ? `${temp.toFixed(0)}°C` : '--°C';
+
+    // Real-time parsed log progress strip
+    const stepBar = $('live-step-bar');
+    const stepTrack = stepBar.parentElement;
+    let pct = 0;
+    let titleTxt = tel.phase_label || '待機中';
+    let countTxt = '-';
+
+    if (healthState === 'COMPLETED') {
+      pct = 100;
+      titleTxt = '全工程完了';
+      countTxt = '100%';
+    } else if (ts.phase === 'phase1_eval' || ts.phase === 'test_eval' || parsed.mode === 'eval') {
+      const evalCount = Object.keys(parsed.eval_results || {}).length;
+      pct = Math.min(100, Math.round((Math.max(1, evalCount) / MODEL_META.length) * 100));
+      titleTxt = `${ts.phase === 'test_eval' ? 'Test' : 'Val'} TTA 評価 (${evalCount}/${MODEL_META.length} 完了)`;
+      countTxt = parsed.model ? `現在: ${parsed.model}` : `${evalCount}/${MODEL_META.length}`;
+    } else if (typeof parsed.step_pct === 'number' && parsed.step_pct < 100) {
+      pct = parsed.step_pct;
+      titleTxt = `${parsed.model || '-'} · Ep ${parsed.epoch || '-'}/${parsed.total_epochs || 7} ${parsed.stage || ''} (${parsed.resolution_px || '-'}px)`;
+      countTxt = `${parsed.step ?? '-'} / ${parsed.total_steps ?? '-'} steps (${pct}%)`;
+    } else if (parsed.last_epoch_summary) {
+      pct = 100;
+      titleTxt = parsed.last_epoch_summary;
+      countTxt = parsed.peak_vram_gb ? `Peak VRAM ${parsed.peak_vram_gb} GB` : '完了';
+    } else if (parsed.resume_ckpt) {
+      pct = 25;
+      titleTxt = `チェックポイント読込: ${parsed.resume_ckpt}`;
+      countTxt = parsed.resume_size || '-';
     }
-    flushList();
-    flushTable();
-    if (inCode) html.push('</pre>');
-    return html.join('');
+
+    stepBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    if (stepTrack) stepTrack.setAttribute('aria-valuenow', String(pct));
+    $('live-step-title').textContent = titleTxt;
+    $('live-step-count').textContent = countTxt;
+
+    const epText = parsed.model
+      ? `${parsed.model} · Ep${parsed.epoch ?? '-'}/${parsed.total_epochs ?? 7} (${parsed.resolution_px ?? '-'}px)`
+      : (ts.current_model ? `${ts.current_model} · Ep${ts.current_epoch || 0}/7` : '-');
+    $('pm-model-ep').textContent = epText;
+
+    if (typeof parsed.live_loss === 'number' && typeof parsed.live_acc_pct === 'number') {
+      $('pm-loss-acc').textContent = `loss ${parsed.live_loss.toFixed(3)} · ${parsed.live_acc_pct.toFixed(2)}%`;
+    } else {
+      $('pm-loss-acc').textContent = '-';
+    }
+
+    if (typeof parsed.last_epoch_val_acc === 'number') {
+      const nllTxt = typeof parsed.last_epoch_val_nll === 'number' ? ` (NLL ${parsed.last_epoch_val_nll.toFixed(4)})` : '';
+      $('pm-last-val').textContent = `${parsed.last_epoch_val_acc.toFixed(2)}%${nllTxt}`;
+    } else if (parsed.last_epoch_summary) {
+      $('pm-last-val').textContent = parsed.last_epoch_summary;
+    } else {
+      $('pm-last-val').textContent = '-';
+    }
+
+    const hists = (metricsData && metricsData.val_histories) || {};
+    let topAcc = typeof tel.best_single_val_acc === 'number' ? tel.best_single_val_acc : null;
+    let topName = tel.best_single_model || '';
+    MODEL_META.forEach((m) => {
+      const h = hists[`${m.alias}_val_history.json`];
+      if (h && typeof h.best_valid_acc === 'number' && (topAcc === null || h.best_valid_acc > topAcc)) {
+        topAcc = h.best_valid_acc;
+        topName = m.shortName;
+      }
+    });
+    $('pm-top-val').textContent = topAcc !== null ? `${topName} · ${(topAcc * 100).toFixed(2)}%` : '-';
+  }
+
+  function renderModelMiniGrid(statusData, metricsData) {
+    const live = statusData.live_status || {};
+    const ts = statusData.train_status || live.train_status || {};
+    const ckpts = live.checkpoints || [];
+    const ckptMap = {};
+    ckpts.forEach((c) => { if (c && c.name) ckptMap[c.name] = c; });
+    const hists = (metricsData && metricsData.val_histories) || {};
+    const tsModels = ts.models || {};
+
+    const activeName = ts.current_model || '';
+    $('model-mini-grid').innerHTML = MODEL_META.map((m) => {
+      const ck = ckptMap[m.shortName] || {};
+      const tm = tsModels[m.shortName] || {};
+      const histObj = hists[`${m.alias}_val_history.json`] || {};
+
+      const bestVal = typeof histObj.best_valid_acc === 'number'
+        ? histObj.best_valid_acc
+        : (typeof tm.best_val_acc === 'number' ? tm.best_val_acc : null);
+      const bestEp = histObj.best_epoch || tm.best_epoch;
+      const valStr = bestVal !== null ? `${(bestVal * 100).toFixed(2)}%` : '--';
+      const epStr = bestEp ? `@Ep${bestEp}` : '';
+
+      const p1Raw = ck.phase1 || tm.phase1 || '未着手';
+      const p1Label = p1Raw.includes('完了') || p1Raw === 'completed'
+        ? (p1Raw.includes('推論済') ? 'P1+Val済' : 'P1済')
+        : (p1Raw.includes('学習中') ? 'P1学習' : p1Raw);
+      const p2Raw = ck.phase2 || tm.phase2 || '未着手';
+      const p2Label = (p2Raw.includes('完了') || p2Raw === 'completed') ? '50k済' : (p2Raw === '未着手' ? '50k未' : p2Raw);
+
+      const isActive = activeName === m.shortName;
+      return `
+        <article class="sheet model-mini-card ${isActive ? 'active' : ''}">
+          <div class="model-mini-top">
+            <span class="model-mini-name">${escapeHtml(m.shortName)}</span>
+            <span class="model-mini-acc mono">${escapeHtml(valStr)} <small class="muted">${escapeHtml(epStr)}</small></span>
+          </div>
+          <div class="model-mini-phases">
+            ${statusTag(p1Label)}
+            ${statusTag(p2Label)}
+          </div>
+        </article>
+      `;
+    }).join('');
+  }
+
+  function renderWatchdog(statusData) {
+    const cfg = statusData.config || {};
+    const tel = statusData.telemetry || {};
+    const alertObj = statusData.latest_alert;
+
+    const maxRec = cfg.max_auto_recoveries ?? 5;
+    const execRec = cfg.auto_recoveries_executed ?? 0;
+    $('watchdog-counter').textContent = `自動復旧: ${execRec} / ${maxRec}`;
+
+    const activeEl = document.activeElement;
+    if (activeEl !== $('chk-autorecover')) {
+      $('chk-autorecover').checked = Boolean(cfg.auto_recover_enabled);
+    }
+    if (activeEl !== $('input-max-recoveries')) {
+      $('input-max-recoveries').value = maxRec;
+    }
+    if (activeEl !== $('input-stale-sec')) {
+      $('input-stale-sec').value = cfg.stale_threshold_sec ?? 240;
+    }
+    if (activeEl !== $('input-webhook-url')) {
+      $('input-webhook-url').value = cfg.recovery_webhook_url || '';
+    }
+
+    const note = $('watchdog-alert-note');
+    if (tel.needs_recovery) {
+      note.className = 'wd-note mono alert';
+      note.textContent = `停止検知: ${tel.recovery_reason}`;
+    } else if (alertObj && alertObj.timestamp) {
+      note.className = 'wd-note mono muted';
+      const tStr = formatUtcToJstShort(alertObj.timestamp);
+      const recTxt = alertObj.auto_recovered ? `→ 自動復旧済み (${alertObj.recovery_command_id || ''})` : '→ 通知済み';
+      note.textContent = `直近アラート (${tStr}): ${alertObj.health_state || '-'} ${recTxt}`;
+    } else {
+      note.className = 'wd-note mono muted';
+      note.textContent = cfg.auto_recover_enabled
+        ? 'Watchdog 有効 · 停止時は force_retrain=false で自動再開します'
+        : '正常監視中 · 停止時はボタンまたは自動復旧で再開可能';
+    }
+  }
+
+  function renderCommands(cmdData) {
+    const cmds = (cmdData && cmdData.commands) || [];
+    $('cmd-active-count').textContent = `${cmds.length} 件`;
+    if (!cmds.length) {
+      $('command-history-body').innerHTML = '<tr><td colspan="4" class="empty-cell">コマンド履歴はまだありません</td></tr>';
+      return;
+    }
+    $('command-history-body').innerHTML = cmds.slice(0, 15).map((c) => {
+      const st = c.status || 'pending';
+      let cls = '';
+      if (st === 'completed') cls = 'ok';
+      else if (st === 'running') cls = 'run';
+      else if (st === 'pending') cls = 'warn';
+      else if (st === 'failed') cls = 'err';
+      const ts = formatUtcToJstShort(c.created_at).replace(' JST', '');
+      return `
+        <tr>
+          <td class="mono">${escapeHtml(ts)}</td>
+          <td class="mono"><strong>${escapeHtml(c.action)}</strong></td>
+          <td class="mono">${escapeHtml(c.source || '-')}</td>
+          <td><span class="tag ${cls}" title="${escapeHtml(c.error || c.result || '')}">${escapeHtml(st)}</span></td>
+        </tr>
+      `;
+    }).join('');
   }
 
   function pickBestEntry(summaryMap) {
@@ -171,10 +349,8 @@
     return best;
   }
 
-  function renderKpis(statusData, metricsData) {
+  function renderResultsKpis(statusData, metricsData) {
     const live = statusData.live_status || {};
-    const ts = statusData.train_status || live.train_status || {};
-    const cfg = statusData.config || {};
     const fs = metricsData.final_summary || live.final_summary || {};
     const opt = metricsData.ensemble_opt_summary || {};
 
@@ -184,98 +360,49 @@
 
     if (bestTest) {
       $('kpi-test-acc').textContent = `${(bestTest.acc * 100).toFixed(2)}%`;
-      $('kpi-test-sub').textContent = `${bestTest.method} · err=${bestTest.errors} · NLL=${Number(bestTest.nll).toFixed(4)}`;
+      $('kpi-test-sub').textContent = `${bestTest.method} · 誤分類 ${bestTest.errors} · NLL ${Number(bestTest.nll).toFixed(4)}`;
     } else {
       $('kpi-test-acc').textContent = '--';
-      $('kpi-test-sub').textContent = ts.phase ? `現在: ${ts.phase}` : '評価待ち';
+      $('kpi-test-sub').textContent = '最終テスト未実行/実行中';
     }
 
     const bestVal = pickBestEntry(fs.val_ensemble);
     if (bestVal) {
       $('kpi-val-acc').textContent = `${(bestVal.acc * 100).toFixed(2)}%`;
-      $('kpi-val-sub').textContent = `${bestVal.method} · err=${bestVal.errors}`;
+      $('kpi-val-sub').textContent = `${bestVal.method} · 誤分類 ${bestVal.errors}/${bestVal.total || 5000}`;
     } else {
-      const hists = metricsData.val_histories || {};
-      let maxVal = null;
-      let maxName = '';
-      for (const [fn, h] of Object.entries(hists)) {
-        if (h && typeof h.best_valid_acc === 'number' && (maxVal === null || h.best_valid_acc > maxVal)) {
-          maxVal = h.best_valid_acc;
-          maxName = fn.replace('_val_history.json', '');
-        }
-      }
-      if (maxVal !== null) {
-        $('kpi-val-acc').textContent = `${(maxVal * 100).toFixed(2)}%`;
-        $('kpi-val-sub').textContent = `暫定トップ単体: ${maxName}`;
-      } else {
-        $('kpi-val-acc').textContent = '--';
-        $('kpi-val-sub').textContent = 'Phase 1 実行中/未完了';
-      }
+      $('kpi-val-acc').textContent = '--';
+      $('kpi-val-sub').textContent = 'Phase 1 アンサンブル集計待ち';
     }
 
-    if (live.gpu) {
-      const parts = String(live.gpu).split(',').map((s) => s.trim());
-      $('kpi-gpu').textContent = parts.length >= 2 ? `${parts[1]} (${parts[0].replace('NVIDIA GeForce ', '')})` : live.gpu;
-      $('kpi-gpu-sub').textContent = parts.length >= 5
-        ? `VRAM ${parts[2]} / ${parts[3]} · ${parts[4]}°C · ${live.running ? 'RUNNING' : 'IDLE'}`
-        : (live.running ? 'RUNNING' : 'STOPPED');
-    } else {
-      $('kpi-gpu').textContent = ts.gpu ? ts.gpu.replace('NVIDIA GeForce ', '') : '--';
-      $('kpi-gpu-sub').textContent = `state=${ts.state || 'unknown'} · model=${ts.current_model || '-'}`;
-    }
-
-    const enabled = Boolean(cfg.auto_loop_enabled);
-    $('kpi-autoloop').textContent = enabled ? 'ACTIVE' : 'OFF';
-    $('kpi-autoloop').style.color = enabled ? 'var(--emerald)' : 'var(--ink)';
-    $('kpi-autoloop-sub').textContent = `実行回数: ${cfg.auto_steps_executed || 0} / ${cfg.max_auto_steps ?? 2}`;
-
-    $('chk-autoloop').checked = enabled;
-    $('input-max-steps').value = cfg.max_auto_steps ?? 2;
-    $('phase-indicator').textContent = `${ts.state || '-'} · ${ts.phase || '-'} · ${ts.current_model || '-'} (${ts.current_epoch || 0}/${ts.total_epochs || 7})`;
-  }
-
-  function statusTag(txt) {
-    const s = String(txt || '未着手');
-    let cls = '';
-    if (s.includes('完了')) cls = 'ok';
-    else if (s.includes('学習中')) cls = 'run';
-    else if (s.includes('fail') || s.includes('error')) cls = 'err';
-    return `<span class="tag ${cls}">${escapeHtml(s)}</span>`;
-  }
-
-  function renderModelMatrix(statusData, metricsData) {
-    const live = statusData.live_status || {};
-    const ckpts = live.checkpoints || [];
-    const ckptMap = {};
-    ckpts.forEach((c) => { if (c && c.name) ckptMap[c.name] = c; });
-
-    const fs = metricsData.final_summary || live.final_summary || {};
-    const singleTest = fs.single_model_test || {};
     const hists = metricsData.val_histories || {};
-
-    const rows = MODEL_META.map((m) => {
-      const ck = ckptMap[m.shortName] || {};
-      const histObj = hists[`${m.alias}_val_history.json`] || hists[m.shortName] || {};
-      const st = singleTest[m.shortName] || {};
-      const valBest = typeof histObj.best_valid_acc === 'number'
-        ? `${(histObj.best_valid_acc * 100).toFixed(2)}% (Ep${histObj.best_epoch || '-'})`
-        : '-';
-      const test8v = typeof st.tta8_acc === 'number'
-        ? `${(st.tta8_acc * 100).toFixed(2)}%`
-        : '-';
-
-      return `
-        <tr>
-          <td><strong>${escapeHtml(m.shortName)}</strong></td>
-          <td>${statusTag(ck.phase1)}</td>
-          <td>${statusTag(ck.phase2)}</td>
-          <td class="num">${escapeHtml(valBest)}</td>
-          <td class="num">${escapeHtml(test8v)}</td>
-        </tr>
-      `;
+    let topAcc = null;
+    let topName = '';
+    let topEp = '';
+    MODEL_META.forEach((m) => {
+      const h = hists[`${m.alias}_val_history.json`];
+      if (h && typeof h.best_valid_acc === 'number' && (topAcc === null || h.best_valid_acc > topAcc)) {
+        topAcc = h.best_valid_acc;
+        topName = m.shortName;
+        topEp = h.best_epoch || '-';
+      }
     });
+    if (topAcc !== null) {
+      $('kpi-single-best').textContent = `${(topAcc * 100).toFixed(2)}%`;
+      $('kpi-single-sub').textContent = `${topName} @ Epoch ${topEp}`;
+    } else {
+      $('kpi-single-best').textContent = '--';
+      $('kpi-single-sub').textContent = '学習履歴待ち';
+    }
 
-    $('model-matrix-body').innerHTML = rows.join('');
+    if (opt.best_val_result && typeof opt.best_val_result.acc === 'number') {
+      const ov = opt.best_val_result;
+      $('kpi-opt-val').textContent = `${(ov.acc * 100).toFixed(2)}%`;
+      $('kpi-opt-sub').textContent = `${ov.method || 'Val-Opt'} · NLL ${Number(ov.nll || 0).toFixed(4)}`;
+    } else {
+      $('kpi-opt-val').textContent = '--';
+      $('kpi-opt-sub').textContent = '「Val重み最適化」で探索可能';
+    }
   }
 
   function renderEpochChart(metricsData) {
@@ -294,7 +421,7 @@
     });
 
     if (series.length === 0) {
-      container.innerHTML = '<p class="empty-cell">Phase 1 のモデル履歴 (`*_val_history.json`) が届くと曲線を描画します</p>';
+      container.innerHTML = '<p class="empty-cell">モデル履歴 (`*_val_history.json`) が届くと曲線を描画します</p>';
       return;
     }
 
@@ -312,11 +439,11 @@
 
     const maxEpochs = Math.max(...series.map((s) => s.vals.length), 2);
     const W = 540;
-    const H = 210;
+    const H = 200;
     const padL = 48;
     const padR = 14;
-    const padT = 14;
-    const padB = 26;
+    const padT = 12;
+    const padB = 24;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
@@ -328,8 +455,8 @@
       const frac = i / 4;
       const yVal = minY + (1 - frac) * (maxY - minY);
       const y = padT + frac * plotH;
-      const label = state.chartMetric === 'acc' ? `${yVal.toFixed(1)}%` : yVal.toFixed(3);
-      gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e4e1d8" stroke-width="1" />`;
+      const label = state.chartMetric === 'acc' ? `${yVal.toFixed(2)}%` : yVal.toFixed(3);
+      gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e2dfd5" stroke-width="1" />`;
       gridSvg += `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="#71717a">${label}</text>`;
     }
     for (let ep = 0; ep < maxEpochs; ep++) {
@@ -342,7 +469,7 @@
       const pts = s.vals.map((v, i) => `${xPos(i).toFixed(1)},${yPos(v).toFixed(1)}`).join(' ');
       linesSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="${pts}" />`;
       s.vals.forEach((v, i) => {
-        linesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(v).toFixed(1)}" r="3.2" fill="${s.color}" />`;
+        linesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(v).toFixed(1)}" r="3.1" fill="${s.color}" />`;
       });
     });
 
@@ -351,7 +478,7 @@
     ).join('');
 
     container.innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" width="100%" height="210" role="img" aria-label="Validation curve chart">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Validation curve chart">
         ${gridSvg}
         ${linesSvg}
       </svg>
@@ -402,8 +529,40 @@
       : '<tr><td colspan="5" class="empty-cell">評価完了後に表示されます</td></tr>';
   }
 
-  function renderClassErrors(metricsData, statusData) {
+  function renderDetailPanel(metricsData, statusData) {
     const fs = metricsData.final_summary || (statusData.live_status || {}).final_summary || {};
+    const hists = metricsData.val_histories || {};
+    const singleTest = fs.single_model_test || {};
+    const parsedEval = ((statusData.telemetry || {}).parsed_log || {}).eval_results || {};
+
+    $('detail-model-body').innerHTML = MODEL_META.map((m) => {
+      const hObj = hists[`${m.alias}_val_history.json`] || {};
+      const ev = parsedEval[m.shortName] || {};
+      const evVal = ev.val || {};
+      const st = singleTest[m.shortName] || {};
+
+      const epBest = typeof hObj.best_valid_acc === 'number'
+        ? `${(hObj.best_valid_acc * 100).toFixed(2)}% (Ep${hObj.best_epoch || '-'})`
+        : '-';
+      const v1 = evVal.single ? `${evVal.single.acc_pct.toFixed(2)}%` : '-';
+      const v2 = evVal.tta2 ? `${evVal.tta2.acc_pct.toFixed(2)}%` : '-';
+      const v8 = evVal.tta8 ? `${evVal.tta8.acc_pct.toFixed(2)}%` : '-';
+      const t8 = typeof st.tta8_acc === 'number'
+        ? `${(st.tta8_acc * 100).toFixed(2)}%`
+        : (ev.test && ev.test.tta8 ? `${ev.test.tta8.acc_pct.toFixed(2)}%` : '-');
+
+      return `
+        <tr>
+          <td><strong>${escapeHtml(m.shortName)}</strong></td>
+          <td class="num">${escapeHtml(epBest)}</td>
+          <td class="num">${escapeHtml(v1)}</td>
+          <td class="num">${escapeHtml(v2)}</td>
+          <td class="num">${escapeHtml(v8)}</td>
+          <td class="num"><strong>${escapeHtml(t8)}</strong></td>
+        </tr>
+      `;
+    }).join('');
+
     const perClass = fs.per_class_val_errors || {};
     const entries = Object.entries(perClass).sort((a, b) => Number(b[1]) - Number(a[1]));
     if (!entries.length) {
@@ -423,84 +582,53 @@
     }).join('');
   }
 
-  function renderAnalysis(analysis) {
-    state.lastAnalysis = analysis;
-    if (!analysis) return;
-    $('analysis-meta').textContent = `ソース: ${analysis.source || '-'} · 生成: ${analysis.generated_at || '-'} · 推奨: ${analysis.recommended_action || '-'}`;
-    $('analysis-report-body').innerHTML = renderSimpleMarkdown(analysis.markdown || '');
-
-    const rec = analysis.recommended_action;
-    const btn = $('btn-apply-recommendation');
-    if (rec && rec !== 'wait' && rec !== 'done') {
-      btn.textContent = `推奨を実行 (${rec})`;
-      btn.classList.remove('hidden');
-    } else {
-      btn.classList.add('hidden');
-    }
-  }
-
-  function renderCommands(cmdData) {
-    const cmds = (cmdData && cmdData.commands) || [];
-    if (!cmds.length) {
-      $('command-history-body').innerHTML = '<tr><td colspan="4" class="empty-cell">コマンド履歴はまだありません</td></tr>';
-      return;
-    }
-    $('command-history-body').innerHTML = cmds.slice(0, 12).map((c) => {
-      const st = c.status || 'pending';
-      let cls = '';
-      if (st === 'completed') cls = 'ok';
-      else if (st === 'running') cls = 'run';
-      else if (st === 'pending') cls = 'warn';
-      else if (st === 'failed') cls = 'err';
-      const ts = String(c.created_at || '').replace('T', ' ').slice(0, 19);
-      return `
-        <tr>
-          <td class="mono">${escapeHtml(ts)}</td>
-          <td class="mono"><strong>${escapeHtml(c.action)}</strong></td>
-          <td class="mono">${escapeHtml(c.source || '-')}</td>
-          <td><span class="tag ${cls}" title="${escapeHtml(c.error || c.result || '')}">${escapeHtml(st)}</span></td>
-        </tr>
-      `;
-    }).join('');
-  }
-
   async function renderPlots(plotNames) {
     const gallery = $('plots-gallery');
-    state.plotBlobUrls.forEach((u) => URL.revokeObjectURL(u));
-    state.plotBlobUrls = [];
-
     if (!Array.isArray(plotNames) || plotNames.length === 0) {
+      state.plotBlobMap.forEach((u) => URL.revokeObjectURL(u));
+      state.plotBlobMap.clear();
       gallery.innerHTML = '<p class="empty-cell">グラフが GCS に同期されるとここに表示されます</p>';
       return;
     }
 
+    const nextSet = new Set(plotNames);
+    for (const [k, u] of state.plotBlobMap.entries()) {
+      if (!nextSet.has(k)) {
+        URL.revokeObjectURL(u);
+        state.plotBlobMap.delete(k);
+      }
+    }
+
     const cards = [];
     for (const name of plotNames) {
-      try {
-        const headers = state.apiKey ? { Authorization: `Bearer ${state.apiKey}` } : {};
-        const resp = await fetch(`/api/plots/${encodeURIComponent(name)}`, { headers });
-        if (!resp.ok) continue;
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        state.plotBlobUrls.push(url);
-        cards.push(`
-          <figure class="plot-card">
-            <img src="${url}" alt="${escapeHtml(name)}" loading="lazy" />
-            <figcaption class="plot-caption">${escapeHtml(name)}</figcaption>
-          </figure>
-        `);
-      } catch (_) {
-        // Skip failed plot silently
+      let url = state.plotBlobMap.get(name);
+      if (!url) {
+        try {
+          const headers = state.apiKey ? { Authorization: `Bearer ${state.apiKey}` } : {};
+          const resp = await fetch(`/api/plots/${encodeURIComponent(name)}`, { headers });
+          if (!resp.ok) continue;
+          const blob = await resp.blob();
+          url = URL.createObjectURL(blob);
+          state.plotBlobMap.set(name, url);
+        } catch (_) {
+          continue;
+        }
       }
+      cards.push(`
+        <figure class="plot-card" data-plot-name="${escapeHtml(name)}" data-plot-url="${url}" tabindex="0" role="button" aria-label="${escapeHtml(name)} を拡大">
+          <img src="${url}" alt="${escapeHtml(name)}" loading="lazy" />
+          <figcaption class="plot-caption">${escapeHtml(name)}</figcaption>
+        </figure>
+      `);
     }
     gallery.innerHTML = cards.length ? cards.join('') : '<p class="empty-cell">グラフの取得に失敗しました</p>';
   }
 
-  function renderIntegrationPanel() {
+  function renderIntegrationModal(statusData) {
     const origin = window.location.origin;
     const keyHint = state.apiKey ? state.apiKey : '<YOUR_DASHBOARD_API_KEY>';
     $('code-openapi-url').textContent = `${origin}/openapi.json`;
-    $('code-curl-example').textContent = `curl -s -H "Authorization: Bearer ${keyHint}" "${origin}/api/status" | jq .`;
+    $('code-curl-example').textContent = `curl -s -X POST -H "Authorization: Bearer ${keyHint}" -H "Content-Type: application/json" -d '{"auto_enqueue":true}' "${origin}/api/watchdog/check" | jq .`;
     $('code-mcp-config').textContent = JSON.stringify({
       mcpServers: {
         'cifar10-cloud-lab': {
@@ -511,33 +639,45 @@
         },
       },
     }, null, 2);
+    const tel = (statusData && statusData.telemetry) || {};
+    $('code-muse-prompt').textContent = tel.muse_recovery_prompt || (
+      'cifar10-cloud-lab MCP の check_and_recover(auto_enqueue=true) を実行し、学習が停止していれば force_retrain=false で再開してください。'
+    );
   }
 
   async function refreshAll() {
     setConnStatus('更新中…', '');
     try {
-      const [statusData, metricsData, analysisData, cmdData] = await Promise.all([
+      const [statusData, metricsData, cmdData] = await Promise.all([
         apiFetch('/api/status'),
         apiFetch('/api/metrics'),
-        apiFetch('/api/analysis'),
-        apiFetch('/api/commands?limit=12'),
+        apiFetch('/api/commands?limit=15'),
       ]);
       state.lastStatus = statusData;
       state.lastMetrics = metricsData;
 
-      renderKpis(statusData, metricsData);
-      renderModelMatrix(statusData, metricsData);
+      renderLiveHero(statusData, metricsData);
+      renderModelMiniGrid(statusData, metricsData);
+      renderWatchdog(statusData);
+      renderCommands(cmdData);
+
+      const logLines = statusData.log_tail || [];
+      $('log-line-meta').textContent = `${logLines.length} lines`;
+      const logEl = $('train-log-pre');
+      logEl.textContent = logLines.join('\n') || 'ログはまだ同期されていません。';
+      if ($('chk-follow-log').checked) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      renderResultsKpis(statusData, metricsData);
       renderEpochChart(metricsData);
       renderEnsembleTable(metricsData, statusData);
-      renderClassErrors(metricsData, statusData);
-      renderAnalysis(analysisData);
-      renderCommands(cmdData);
-      $('train-log-pre').textContent = (statusData.log_tail || []).join('\n') || 'ログはまだ同期されていません。';
+      renderDetailPanel(metricsData, statusData);
+      renderIntegrationModal(statusData);
       await renderPlots(metricsData.plots || []);
-      renderIntegrationPanel();
 
       const nowStr = new Date().toLocaleTimeString('ja-JP', { hour12: false });
-      setConnStatus(`接続済み (${nowStr})`, 'ok');
+      setConnStatus(`接続 (${nowStr})`, 'ok');
     } catch (err) {
       setConnStatus(err.message || '接続エラー', 'err');
     }
@@ -552,10 +692,19 @@
       method: 'POST',
       body: JSON.stringify({ action, params, source }),
     });
-    showToast(`コマンドをキューへ投入しました: ${cmd.action} (${cmd.id})`, 'ok');
-    const cmdData = await apiFetch('/api/commands?limit=12');
+    showToast(`コマンド投入: ${cmd.action} (${cmd.id})`, 'ok');
+    const cmdData = await apiFetch('/api/commands?limit=15');
     renderCommands(cmdData);
     return cmd;
+  }
+
+  function openModal(id) {
+    const el = $(id);
+    if (el) el.classList.remove('hidden');
+  }
+
+  function closeAllModals() {
+    document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
   }
 
   function registerWebMcpTools() {
@@ -568,7 +717,7 @@
       const tools = [
         {
           name: 'get_training_status',
-          description: 'Get live GPU status, training progress, and auto-loop config.',
+          description: 'Get live GPU status, parsed train.log telemetry, and watchdog config.',
           inputSchema: { type: 'object', properties: {} },
           execute: async () => apiFetch('/api/status'),
         },
@@ -579,10 +728,18 @@
           execute: async () => apiFetch('/api/metrics'),
         },
         {
-          name: 'run_gemini_analysis',
-          description: 'Run Gemini error analysis and get next-experiment recommendations.',
-          inputSchema: { type: 'object', properties: {} },
-          execute: async () => apiFetch('/api/analysis/run', { method: 'POST', body: '{}' }),
+          name: 'check_and_recover',
+          description: 'Detect stall/disconnect and safely re-enqueue training from checkpoints when auto_enqueue=true.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              auto_enqueue: { type: 'boolean' },
+            },
+          },
+          execute: async (input) => apiFetch('/api/watchdog/check', {
+            method: 'POST',
+            body: JSON.stringify({ auto_enqueue: Boolean(input && input.auto_enqueue), source: 'webmcp' }),
+          }),
         },
         {
           name: 'enqueue_training_command',
@@ -592,7 +749,7 @@
             properties: {
               action: {
                 type: 'string',
-                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'run_analysis', 'pull_artifacts', 'stop'],
+                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'stop'],
               },
               models: { type: 'array', items: { type: 'string' } },
               force_retrain: { type: 'boolean' },
@@ -613,28 +770,30 @@
   }
 
   function bindEvents() {
+    $('tab-btn-live').addEventListener('click', () => switchTab('live'));
+    $('tab-btn-results').addEventListener('click', () => switchTab('results'));
+
     $('auth-form').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       state.apiKey = $('input-api-key').value.trim();
       localStorage.setItem(STORAGE_KEY, state.apiKey);
       $('auth-banner').classList.add('hidden');
-      renderIntegrationPanel();
+      renderIntegrationModal(state.lastStatus);
       await refreshAll();
     });
 
     $('btn-change-key').addEventListener('click', () => {
       $('input-api-key').value = state.apiKey;
-      $('auth-banner').classList.remove('hidden');
+      $('auth-banner').classList.toggle('hidden');
     });
 
     $('btn-refresh').addEventListener('click', refreshAll);
 
     $('toggle-autorefresh').addEventListener('change', (ev) => {
+      clearInterval(state.refreshTimer);
       if (ev.target.checked) {
-        clearInterval(state.refreshTimer);
-        state.refreshTimer = setInterval(refreshAll, 30000);
+        state.refreshTimer = setInterval(refreshAll, REFRESH_INTERVAL_MS);
       } else {
-        clearInterval(state.refreshTimer);
         state.refreshTimer = null;
       }
     });
@@ -642,41 +801,38 @@
     $('btn-chart-acc').addEventListener('click', () => {
       state.chartMetric = 'acc';
       $('btn-chart-acc').classList.add('active');
+      $('btn-chart-acc').setAttribute('aria-pressed', 'true');
       $('btn-chart-nll').classList.remove('active');
+      $('btn-chart-nll').setAttribute('aria-pressed', 'false');
       if (state.lastMetrics) renderEpochChart(state.lastMetrics);
     });
 
     $('btn-chart-nll').addEventListener('click', () => {
       state.chartMetric = 'nll';
       $('btn-chart-nll').classList.add('active');
+      $('btn-chart-nll').setAttribute('aria-pressed', 'true');
       $('btn-chart-acc').classList.remove('active');
+      $('btn-chart-acc').setAttribute('aria-pressed', 'false');
       if (state.lastMetrics) renderEpochChart(state.lastMetrics);
     });
 
-    $('btn-run-analysis').addEventListener('click', async () => {
-      const btn = $('btn-run-analysis');
-      btn.disabled = true;
-      try {
-        const rep = await apiFetch('/api/analysis/run', { method: 'POST', body: '{}' });
-        renderAnalysis(rep);
-        showToast(`Gemini/自動解析が完了しました (${rep.source})`, 'ok');
-      } catch (err) {
-        showToast(`解析エラー: ${err.message}`, 'err');
-      } finally {
-        btn.disabled = false;
-      }
+    $('btn-detail-models').addEventListener('click', () => {
+      state.detailPane = 'models';
+      $('btn-detail-models').classList.add('active');
+      $('btn-detail-classes').classList.remove('active');
+      $('detail-models-pane').classList.remove('hidden');
+      $('detail-classes-pane').classList.add('hidden');
     });
 
-    $('btn-apply-recommendation').addEventListener('click', async () => {
-      const rec = state.lastAnalysis && state.lastAnalysis.recommended_action;
-      if (!rec || rec === 'wait' || rec === 'done') return;
-      try {
-        await sendCommand(rec, state.lastAnalysis.recommended_params || {}, 'web-recommendation');
-      } catch (err) {
-        showToast(`実行エラー: ${err.message}`, 'err');
-      }
+    $('btn-detail-classes').addEventListener('click', () => {
+      state.detailPane = 'classes';
+      $('btn-detail-classes').classList.add('active');
+      $('btn-detail-models').classList.remove('active');
+      $('detail-classes-pane').classList.remove('hidden');
+      $('detail-models-pane').classList.add('hidden');
     });
 
+    // Operations Panel Actions
     $('btn-start-phase2').addEventListener('click', () =>
       sendCommand('start_phase2', { models: selectedModels() }).catch((e) => showToast(e.message, 'err')));
 
@@ -698,20 +854,103 @@
       }
     });
 
-    $('btn-save-config').addEventListener('click', async () => {
+    // Watchdog & Muse Recovery Actions
+    $('btn-save-watchdog').addEventListener('click', async () => {
       try {
         const updated = await apiFetch('/api/config', {
           method: 'PUT',
           body: JSON.stringify({
-            auto_loop_enabled: $('chk-autoloop').checked,
-            max_auto_steps: Number($('input-max-steps').value || 0),
+            auto_recover_enabled: $('chk-autorecover').checked,
+            max_auto_recoveries: Number($('input-max-recoveries').value || 5),
+            stale_threshold_sec: Number($('input-stale-sec').value || 240),
+            recovery_webhook_url: $('input-webhook-url').value.trim(),
           }),
         });
-        showToast(`自律ループ設定を保存しました (enabled=${updated.auto_loop_enabled}, max=${updated.max_auto_steps})`, 'ok');
+        showToast(`Watchdog設定を保存 (auto=${updated.auto_recover_enabled}, 上限=${updated.max_auto_recoveries})`, 'ok');
         await refreshAll();
       } catch (err) {
-        showToast(`設定保存エラー: ${err.message}`, 'err');
+        showToast(`設定エラー: ${err.message}`, 'err');
       }
+    });
+
+    $('btn-test-webhook').addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/api/watchdog/test-webhook', {
+          method: 'POST',
+          body: JSON.stringify({ webhook_url: $('input-webhook-url').value.trim() }),
+        });
+        if (res.ok) {
+          showToast(`Webhook テスト送信成功 (${res.detail})`, 'ok');
+        } else {
+          showToast(`Webhook 送信失敗: ${res.detail}`, 'err');
+        }
+      } catch (err) {
+        showToast(`Webhook エラー: ${err.message}`, 'err');
+      }
+    });
+
+    $('btn-watchdog-recover').addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/api/watchdog/check', {
+          method: 'POST',
+          body: JSON.stringify({ auto_enqueue: true, source: 'web-watchdog' }),
+        });
+        const tel = res.telemetry || {};
+        if (res.enqueued_command) {
+          showToast(`停止検知 → 再開コマンド投入: ${res.enqueued_command.action} (${res.enqueued_command.id})`, 'ok');
+          await refreshAll();
+        } else if (!tel.needs_recovery) {
+          showToast(`復旧不要です (${tel.health_label}: ${tel.activity_label})`, 'ok');
+        } else {
+          showToast(`停止中ですがクールダウンまたは保留コマンド待機中 (${tel.recovery_reason})`, 'err');
+        }
+      } catch (err) {
+        showToast(`復旧チェック失敗: ${err.message}`, 'err');
+      }
+    });
+
+    $('btn-copy-muse-prompt').addEventListener('click', async () => {
+      const promptTxt = (state.lastStatus && state.lastStatus.telemetry && state.lastStatus.telemetry.muse_recovery_prompt)
+        || $('code-muse-prompt').textContent;
+      try {
+        await navigator.clipboard.writeText(promptTxt);
+        showToast('Muse 向け状況・自動再始動プロンプトをコピーしました', 'ok');
+      } catch (_) {
+        openModal('modal-muse');
+        showToast('コピーできなかったためモーダルを開きました', 'err');
+      }
+    });
+
+    // Modals & Lightbox
+    $('btn-open-muse').addEventListener('click', () => {
+      renderIntegrationModal(state.lastStatus);
+      openModal('modal-muse');
+    });
+
+    document.querySelectorAll('[data-close-modal]').forEach((el) => {
+      el.addEventListener('click', closeAllModals);
+    });
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeAllModals();
+    });
+
+    $('plots-gallery').addEventListener('click', (ev) => {
+      const card = ev.target.closest('.plot-card');
+      if (!card) return;
+      $('modal-plot-title').textContent = card.dataset.plotName || 'plot.png';
+      $('lightbox-img').src = card.dataset.plotUrl || '';
+      openModal('modal-plot');
+    });
+
+    $('plots-gallery').addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      const card = ev.target.closest('.plot-card');
+      if (!card) return;
+      ev.preventDefault();
+      $('modal-plot-title').textContent = card.dataset.plotName || 'plot.png';
+      $('lightbox-img').src = card.dataset.plotUrl || '';
+      openModal('modal-plot');
     });
 
     document.querySelectorAll('.btn-copy').forEach((btn) => {
@@ -729,9 +968,10 @@
   }
 
   async function init() {
+    switchTab(state.activeTab);
     bindEvents();
     registerWebMcpTools();
-    renderIntegrationPanel();
+    renderIntegrationModal(null);
 
     try {
       const h = await fetch('/health').then((r) => r.json());
@@ -749,7 +989,7 @@
     }
 
     await refreshAll();
-    state.refreshTimer = setInterval(refreshAll, 30000);
+    state.refreshTimer = setInterval(refreshAll, REFRESH_INTERVAL_MS);
   }
 
   document.addEventListener('DOMContentLoaded', init);

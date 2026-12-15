@@ -3,291 +3,413 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CIFAR-10 Cloud Lab — 学習監視・Gemini誤差分析・遠隔制御</title>
-  <meta name="description" content="GCS連携 CIFAR-10 99.8%アンサンブル学習のリアルタイム監視、Gemini誤差分析、Val-Onlyアンサンブル最適化、およびMeta Muse / MCPエージェント連携コンソール" />
+  <title>CIFAR-10 Cloud Hub — ライブ監視・遠隔操作・結果分析</title>
+  <meta name="description" content="CIFAR-10 99.8%アンサンブル学習のリアルタイム監視、Watchdog自動復旧、Meta Muse MCP連携、および結果分析コンソール" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-inner">
-      <div class="header-title-block">
-        <p class="eyebrow">GCS CONTROL PLANE · GPU.AIMPAST.COM</p>
-        <h1>CIFAR-10 Cloud Lab</h1>
+  <div class="app-shell">
+    <!-- Compact Fixed Header (50px) -->
+    <header class="site-header">
+      <div class="header-left">
+        <div class="brand-block">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-title">CIFAR-10 Cloud Hub</span>
+          <span class="brand-env mono">gpu.aimpast.com</span>
+        </div>
+        <nav class="tab-nav" role="tablist" aria-label="表示モード切替">
+          <button type="button" id="tab-btn-live" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-live" data-tab="live">ライブ監視 &amp; 操作</button>
+          <button type="button" id="tab-btn-results" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-results" data-tab="results">結果 &amp; 分析</button>
+        </nav>
       </div>
+
       <div class="header-actions">
-        <span id="connection-state" class="status-text" aria-live="polite">接続確認中…</span>
+        <span id="connection-state" class="conn-pill mono" aria-live="polite">接続確認中…</span>
         <label class="switch-inline" for="toggle-autorefresh">
-          <input type="checkbox" id="toggle-autorefresh" checked aria-label="30秒ごとの自動更新を有効化" />
-          <span>30s 自動更新</span>
+          <input type="checkbox" id="toggle-autorefresh" checked aria-label="15秒ごとの自動更新を有効化" />
+          <span>15s自動</span>
         </label>
-        <button type="button" id="btn-refresh" class="btn btn-secondary" aria-label="今すぐ最新データを再取得">最新取得</button>
-        <button type="button" id="btn-change-key" class="btn btn-ghost hidden" aria-label="APIキー設定を変更">APIキー</button>
+        <button type="button" id="btn-open-muse" class="btn btn-ghost">Muse / MCP</button>
+        <button type="button" id="btn-refresh" class="btn btn-secondary">更新</button>
+        <button type="button" id="btn-change-key" class="btn btn-ghost hidden">APIキー</button>
       </div>
-    </div>
-  </header>
+    </header>
 
-  <section id="auth-banner" class="auth-bar hidden" aria-label="API認証">
-    <div class="container auth-inner">
-      <div>
-        <strong>API キーが必要です</strong>
-        <span class="muted">Cloud Run の <code>DASHBOARD_API_KEY</code> を入力すると、データ取得・Gemini 解析・遠隔操作が有効になります。</span>
+    <!-- API Key Auth Banner (only shown when unauthorized or editing key) -->
+    <section id="auth-banner" class="auth-bar hidden" aria-label="API認証">
+      <div class="auth-inner">
+        <div class="auth-copy">
+          <strong>API キーが必要です</strong>
+          <span class="muted">Cloud Run の <code>DASHBOARD_API_KEY</code> を入力してください。</span>
+        </div>
+        <form id="auth-form" class="auth-form">
+          <input type="password" id="input-api-key" placeholder="Bearer API Key を入力" autocomplete="off" aria-label="Dashboard API Key" required />
+          <button type="submit" id="btn-unlock" class="btn btn-primary">接続する</button>
+        </form>
       </div>
-      <form id="auth-form" class="auth-form">
-        <input type="password" id="input-api-key" placeholder="Bearer API Key を入力" autocomplete="off" aria-label="Dashboard API Key" required />
-        <button type="submit" id="btn-unlock" class="btn btn-primary">接続する</button>
-      </form>
-    </div>
-  </section>
+    </section>
 
-  <main class="container main-content">
     <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
 
-    <!-- Primary KPI Strip -->
-    <section class="kpi-strip" aria-label="主要メトリクス">
-      <article class="sheet kpi-item">
-        <span class="kpi-label">Final Test 最良精度</span>
-        <div id="kpi-test-acc" class="kpi-value mono">--</div>
-        <p id="kpi-test-sub" class="kpi-sub">Phase 完了待ち</p>
-      </article>
-      <article class="sheet kpi-item">
-        <span class="kpi-label">Phase 1 Val 最良精度</span>
-        <div id="kpi-val-acc" class="kpi-value mono">--</div>
-        <p id="kpi-val-sub" class="kpi-sub">45k/5k リークなし評価</p>
-      </article>
-      <article class="sheet kpi-item">
-        <span class="kpi-label">GPU / VRAM / 状態</span>
-        <div id="kpi-gpu" class="kpi-value mono">--</div>
-        <p id="kpi-gpu-sub" class="kpi-sub">ライブ状態待機中</p>
-      </article>
-      <article class="sheet kpi-item">
-        <span class="kpi-label">自律実験ループ</span>
-        <div id="kpi-autoloop" class="kpi-value mono">OFF</div>
-        <p id="kpi-autoloop-sub" class="kpi-sub">実行回数: 0 / 2</p>
-      </article>
-    </section>
+    <!-- Main Single-Screen Viewport -->
+    <main class="main-viewport">
+      <!-- ==================== TAB 1: LIVE MONITORING & CONTROL ==================== -->
+      <section id="panel-live" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-live">
+        <div class="live-grid">
+          <!-- Left Column: Live Health, Parsed Log Progress, 4 Models, Live Log Stream -->
+          <div class="live-col-left">
+            <!-- 1. Hero Liveness & GPU Telemetry -->
+            <article id="live-hero" class="sheet hero-card state-idle">
+              <div class="hero-main">
+                <div class="hero-status-line">
+                  <span id="hero-state-badge" class="health-badge idle">
+                    <span class="health-dot" aria-hidden="true"></span>
+                    <span id="hero-state-label">待機中</span>
+                  </span>
+                  <span id="hero-heartbeat" class="meta-mono mono">最終同期: -</span>
+                  <span id="hero-pid" class="meta-mono mono">PID: -</span>
+                </div>
+                <h1 id="hero-activity" class="hero-activity">ステータスを読み込み中…</h1>
+              </div>
 
-    <!-- Model Matrix + Epoch Chart -->
-    <section class="grid-two">
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>モデル別進捗・精度マトリクス</h2>
-            <p class="sheet-sub">4系統アーキテクチャ (224→336px Progressive)</p>
-          </div>
-          <span id="phase-indicator" class="meta-mono mono">-</span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>モデル</th>
-                <th>Phase 1</th>
-                <th>Phase 2</th>
-                <th class="num">Val Best</th>
-                <th class="num">Test 8v</th>
-              </tr>
-            </thead>
-            <tbody id="model-matrix-body">
-              <tr><td colspan="5" class="empty-cell">データを読み込み中…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </article>
+              <div class="gpu-gauges" aria-label="GPU テレメトリ">
+                <div class="gauge-row">
+                  <span class="gauge-label">GPU</span>
+                  <div class="gauge-track"><div id="gauge-gpu-bar" class="gauge-fill gpu" style="width:0%"></div></div>
+                  <span id="gauge-gpu-val" class="gauge-val mono">--%</span>
+                </div>
+                <div class="gauge-row">
+                  <span class="gauge-label">VRAM</span>
+                  <div class="gauge-track"><div id="gauge-vram-bar" class="gauge-fill vram" style="width:0%"></div></div>
+                  <span id="gauge-vram-val" class="gauge-val mono">-- / -- GB</span>
+                </div>
+                <div class="gauge-row">
+                  <span class="gauge-label">TEMP</span>
+                  <div class="gauge-track"><div id="gauge-temp-bar" class="gauge-fill temp" style="width:0%"></div></div>
+                  <span id="gauge-temp-val" class="gauge-val mono">--°C</span>
+                </div>
+              </div>
+            </article>
 
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>Validation 推移曲線</h2>
-            <p class="sheet-sub">エポックごとの収束比較</p>
-          </div>
-          <div class="segmented" role="group" aria-label="グラフ指標切替">
-            <button type="button" id="btn-chart-acc" class="seg-btn active" aria-pressed="true">Val Acc %</button>
-            <button type="button" id="btn-chart-nll" class="seg-btn" aria-pressed="false">Val NLL</button>
-          </div>
-        </div>
-        <div id="svg-epoch-chart" class="chart-box" aria-label="Validation精度・損失曲線"></div>
-      </article>
-    </section>
+            <!-- 2. Real-Time Parsed Log Progress Strip -->
+            <article class="sheet progress-card">
+              <div class="progress-head">
+                <div class="progress-title-row">
+                  <span class="section-tag">REALTIME LOG PARSER</span>
+                  <strong id="live-step-title" class="mono">待機中</strong>
+                </div>
+                <span id="live-step-count" class="mono muted">-</span>
+              </div>
+              <div class="step-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="live-step-bar" class="step-fill" style="width:0%"></div>
+              </div>
+              <div class="parsed-metrics-grid">
+                <div class="pm-cell">
+                  <span class="pm-label">モデル / Epoch / 解像度</span>
+                  <span id="pm-model-ep" class="pm-value mono">-</span>
+                </div>
+                <div class="pm-cell">
+                  <span class="pm-label">現在 Loss / Train Acc</span>
+                  <span id="pm-loss-acc" class="pm-value mono">-</span>
+                </div>
+                <div class="pm-cell">
+                  <span class="pm-label">直前エポック Val</span>
+                  <span id="pm-last-val" class="pm-value mono">-</span>
+                </div>
+                <div class="pm-cell">
+                  <span class="pm-label">暫定トップ Val 単体</span>
+                  <span id="pm-top-val" class="pm-value mono">-</span>
+                </div>
+              </div>
+            </article>
 
-    <!-- Ensemble Comparison + Per-Class Errors -->
-    <section class="grid-two">
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>アンサンブル手法別比較</h2>
-            <p class="sheet-sub">2-View / 8-View TTA × 確率平均 / PoE + Val最適化</p>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>方式</th>
-                <th class="num">Val Acc</th>
-                <th class="num">Test Acc</th>
-                <th class="num">誤分類</th>
-                <th class="num">Test NLL</th>
-              </tr>
-            </thead>
-            <tbody id="ensemble-table-body">
-              <tr><td colspan="5" class="empty-cell">評価完了後に表示されます</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </article>
+            <!-- 3. 4-Model Compact Status Strip -->
+            <div id="model-mini-grid" class="model-mini-grid" aria-label="4モデル進捗">
+              <div class="sheet model-mini-card"><span class="muted">読み込み中…</span></div>
+            </div>
 
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>クラス別 Validation 誤分類数</h2>
-            <p class="sheet-sub">5,000 枚中のクラス別エラー分布（テストデータ非参照）</p>
-          </div>
-        </div>
-        <div id="class-error-chart" class="bar-list">
-          <p class="empty-cell">Phase 1 評価完了後に表示されます</p>
-        </div>
-      </article>
-    </section>
-
-    <!-- Gemini Analysis & Remote Control -->
-    <section class="grid-two">
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>Gemini 誤差分析 &amp; 次実験提案</h2>
-            <p id="analysis-meta" class="sheet-sub">未解析</p>
-          </div>
-          <div class="btn-row">
-            <button type="button" id="btn-run-analysis" class="btn btn-primary" aria-label="Gemini誤差分析を実行">解析を実行</button>
-            <button type="button" id="btn-apply-recommendation" class="btn btn-secondary hidden" aria-label="Geminiの推奨アクションをキューに投入">推奨アクションを実行</button>
-          </div>
-        </div>
-        <div id="analysis-report-body" class="markdown-body">
-          <p class="muted">「解析を実行」を押すと、現在の GCS メトリクスから誤差分析レポートと次の一手を生成します。</p>
-        </div>
-      </article>
-
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>遠隔コマンドキュー &amp; 自律ループ制御</h2>
-            <p class="sheet-sub">GCS コマンドキュー経由で GCP VM から gpu.aimpast.com を操作</p>
-          </div>
-        </div>
-
-        <div class="control-block">
-          <div class="control-label">対象モデル選択（再学習・Phase指定用）</div>
-          <div class="checkbox-group" role="group" aria-label="対象モデル選択">
-            <label><input type="checkbox" name="target-model" value="dinov2" checked /> DINOv2-L</label>
-            <label><input type="checkbox" name="target-model" value="eva02" checked /> EVA-02-L</label>
-            <label><input type="checkbox" name="target-model" value="siglip2" checked /> SigLIP2-SO400M</label>
-            <label><input type="checkbox" name="target-model" value="convnext" checked /> ConvNeXt-L</label>
-            <label class="force-check"><input type="checkbox" id="chk-force-retrain" /> キャッシュ無視で再学習</label>
+            <!-- 4. Live train.log Stream (fills remaining height) -->
+            <article class="sheet log-card">
+              <div class="card-head-compact">
+                <div class="card-head-title">
+                  <h2>ライブ train.log</h2>
+                  <span id="log-line-meta" class="meta-mono mono">0 lines</span>
+                </div>
+                <label class="switch-inline" for="chk-follow-log">
+                  <input type="checkbox" id="chk-follow-log" checked />
+                  <span>末尾追従</span>
+                </label>
+              </div>
+              <pre id="train-log-pre" class="log-box mono">ログ待機中…</pre>
+            </article>
           </div>
 
-          <div class="action-grid">
-            <button type="button" id="btn-start-phase2" class="btn btn-primary" aria-label="Phase 2 50k全量学習を開始">Phase 2 (50k) 実行</button>
-            <button type="button" id="btn-optimize-ensemble" class="btn btn-secondary" aria-label="Val-Onlyアンサンブル重み最適化を実行">Val重み最適化</button>
-            <button type="button" id="btn-retrain-models" class="btn btn-secondary" aria-label="選択モデルを再学習">選択モデル再学習</button>
-            <button type="button" id="btn-start-phase1" class="btn btn-secondary" aria-label="Phase 1 45k学習を実行">Phase 1 のみ実行</button>
-            <button type="button" id="btn-pull-artifacts" class="btn btn-secondary" aria-label="最新結果をGCSへ同期回収">結果を回収/同期</button>
-            <button type="button" id="btn-stop-training" class="btn btn-danger" aria-label="実行中の学習を安全停止">学習を安全停止</button>
+          <!-- Right Column: Control Panel (Kept Intact), Watchdog & Muse Recovery, Command History -->
+          <div class="live-col-right">
+            <!-- 1. 操作盤 -->
+            <article class="sheet control-card">
+              <div class="card-head-compact">
+                <h2>遠隔操作盤</h2>
+                <label class="force-check"><input type="checkbox" id="chk-force-retrain" /> キャッシュ無視で再学習</label>
+              </div>
+              <div class="checkbox-group" role="group" aria-label="対象モデル選択">
+                <label><input type="checkbox" name="target-model" value="dinov2" checked /> DINOv2-L</label>
+                <label><input type="checkbox" name="target-model" value="eva02" checked /> EVA-02-L</label>
+                <label><input type="checkbox" name="target-model" value="siglip2" checked /> SigLIP2-SO400M</label>
+                <label><input type="checkbox" name="target-model" value="convnext" checked /> ConvNeXt-L</label>
+              </div>
+              <div class="action-grid">
+                <button type="button" id="btn-start-phase2" class="btn btn-primary">Phase 2 (50k) 実行</button>
+                <button type="button" id="btn-optimize-ensemble" class="btn btn-secondary">Val重み最適化</button>
+                <button type="button" id="btn-retrain-models" class="btn btn-secondary">選択モデル再学習</button>
+                <button type="button" id="btn-start-phase1" class="btn btn-secondary">Phase 1 のみ実行</button>
+                <button type="button" id="btn-pull-artifacts" class="btn btn-secondary">結果を回収/同期</button>
+                <button type="button" id="btn-stop-training" class="btn btn-danger">学習を安全停止</button>
+              </div>
+            </article>
+
+            <!-- 2. Watchdog & Muse Auto-Recovery -->
+            <article class="sheet watchdog-card">
+              <div class="card-head-compact">
+                <h2>停止検知 Watchdog &amp; Muse 再始動</h2>
+                <span id="watchdog-counter" class="meta-mono mono">自動復旧: 0 / 5</span>
+              </div>
+              <div class="wd-row">
+                <label class="switch-inline" for="chk-autorecover">
+                  <input type="checkbox" id="chk-autorecover" />
+                  <span>停止時に自動復旧</span>
+                </label>
+                <label class="num-field">
+                  <span>上限</span>
+                  <input type="number" id="input-max-recoveries" min="0" max="20" value="5" />
+                </label>
+                <label class="num-field">
+                  <span>停止判定(秒)</span>
+                  <input type="number" id="input-stale-sec" min="60" max="1800" step="30" value="240" />
+                </label>
+              </div>
+              <div class="wd-webhook-row">
+                <input type="url" id="input-webhook-url" placeholder="Webhook URL (任意: Discord/Slack停止通知)" aria-label="Webhook URL" />
+                <button type="button" id="btn-test-webhook" class="btn btn-ghost">テスト</button>
+              </div>
+              <div class="wd-btn-row">
+                <button type="button" id="btn-save-watchdog" class="btn btn-secondary">設定保存</button>
+                <button type="button" id="btn-watchdog-recover" class="btn btn-primary">停止検知して再始動</button>
+                <button type="button" id="btn-copy-muse-prompt" class="btn btn-secondary">Muse復旧文コピー</button>
+              </div>
+              <div id="watchdog-alert-note" class="wd-note mono muted">正常監視中 · 停止時は force_retrain=false で安全再開します</div>
+            </article>
+
+            <!-- 3. コマンド履歴 (fills remaining height) -->
+            <article class="sheet history-card">
+              <div class="card-head-compact">
+                <h2>コマンド履歴</h2>
+                <span id="cmd-active-count" class="meta-mono mono">0 件</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>時刻</th>
+                      <th>アクション</th>
+                      <th>経路</th>
+                      <th>状態</th>
+                    </tr>
+                  </thead>
+                  <tbody id="command-history-body">
+                    <tr><td colspan="4" class="empty-cell">コマンド履歴はまだありません</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
           </div>
         </div>
+      </section>
 
-        <div class="control-block divider-top">
-          <div class="autoloop-row">
-            <label class="switch-inline" for="chk-autoloop">
-              <input type="checkbox" id="chk-autoloop" aria-label="自律実験ループを有効化" />
-              <span>完了後に Gemini 推奨アクションを自動実行</span>
-            </label>
-            <label class="steps-input">
-              <span>上限回数</span>
-              <input type="number" id="input-max-steps" min="0" max="20" value="2" aria-label="自律ループの最大ステップ数" />
-            </label>
-            <button type="button" id="btn-save-config" class="btn btn-secondary">設定保存</button>
+      <!-- ==================== TAB 2: RESULTS & ANALYSIS ==================== -->
+      <section id="panel-results" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-results">
+        <div class="results-layout">
+          <!-- KPI Strip (4 compact cards) -->
+          <div class="kpi-strip">
+            <article class="sheet kpi-card">
+              <span class="kpi-label">Final Test 最良精度</span>
+              <div id="kpi-test-acc" class="kpi-value mono">--</div>
+              <p id="kpi-test-sub" class="kpi-sub">評価完了待ち</p>
+            </article>
+            <article class="sheet kpi-card">
+              <span class="kpi-label">Phase 1 Val アンサンブル</span>
+              <div id="kpi-val-acc" class="kpi-value mono">--</div>
+              <p id="kpi-val-sub" class="kpi-sub">45k/5k リークなし評価</p>
+            </article>
+            <article class="sheet kpi-card">
+              <span class="kpi-label">単体モデル最高 Val</span>
+              <div id="kpi-single-best" class="kpi-value mono">--</div>
+              <p id="kpi-single-sub" class="kpi-sub">学習履歴待ち</p>
+            </article>
+            <article class="sheet kpi-card">
+              <span class="kpi-label">Val-Opt 重み最適化</span>
+              <div id="kpi-opt-val" class="kpi-value mono">--</div>
+              <p id="kpi-opt-sub" class="kpi-sub">未実行</p>
+            </article>
+          </div>
+
+          <!-- 2x2 Results Grid filling remaining height -->
+          <div class="results-grid">
+            <!-- Card 1: Epoch Chart -->
+            <article class="sheet result-card">
+              <div class="card-head-compact">
+                <div>
+                  <h2>Validation 推移曲線</h2>
+                  <span class="sheet-sub">4モデル エポック収束比較</span>
+                </div>
+                <div class="segmented" role="group" aria-label="グラフ指標切替">
+                  <button type="button" id="btn-chart-acc" class="seg-btn active" aria-pressed="true">Val Acc %</button>
+                  <button type="button" id="btn-chart-nll" class="seg-btn" aria-pressed="false">Val NLL</button>
+                </div>
+              </div>
+              <div id="svg-epoch-chart" class="chart-box" aria-label="Validation精度・損失曲線"></div>
+            </article>
+
+            <!-- Card 2: Ensemble Table -->
+            <article class="sheet result-card">
+              <div class="card-head-compact">
+                <div>
+                  <h2>アンサンブル手法別比較</h2>
+                  <span class="sheet-sub">2-View / 8-View TTA × 確率平均 / PoE + Val-Opt</span>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>方式</th>
+                      <th class="num">Val Acc</th>
+                      <th class="num">Test Acc</th>
+                      <th class="num">誤分類</th>
+                      <th class="num">Test NLL</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ensemble-table-body">
+                    <tr><td colspan="5" class="empty-cell">評価完了後に表示されます</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <!-- Card 3: Per-Model TTA Breakdown / Class Error Distribution -->
+            <article class="sheet result-card">
+              <div class="card-head-compact">
+                <div>
+                  <h2>モデル別詳細 / クラス別誤分類</h2>
+                  <span class="sheet-sub">TTA別精度と 5,000枚 Val エラー分布</span>
+                </div>
+                <div class="segmented" role="group" aria-label="詳細表示切替">
+                  <button type="button" id="btn-detail-models" class="seg-btn active" aria-pressed="true">モデル別</button>
+                  <button type="button" id="btn-detail-classes" class="seg-btn" aria-pressed="false">クラス誤差</button>
+                </div>
+              </div>
+              <div id="detail-models-pane" class="table-scroll">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>モデル</th>
+                      <th class="num">Ep Best</th>
+                      <th class="num">1v Val</th>
+                      <th class="num">2v Val</th>
+                      <th class="num">8v Val</th>
+                      <th class="num">8v Test</th>
+                    </tr>
+                  </thead>
+                  <tbody id="detail-model-body">
+                    <tr><td colspan="6" class="empty-cell">読み込み中…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div id="detail-classes-pane" class="table-scroll hidden">
+                <div id="class-error-chart" class="bar-list">
+                  <p class="empty-cell">Phase 1 評価完了後に表示されます</p>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 4: Plots Gallery -->
+            <article class="sheet result-card">
+              <div class="card-head-compact">
+                <div>
+                  <h2>診断プロット（クリックで拡大）</h2>
+                  <span class="sheet-sub">学習曲線・混同行列・高確信度誤分類</span>
+                </div>
+              </div>
+              <div id="plots-gallery" class="plots-grid table-scroll">
+                <p class="empty-cell">グラフが GCS に同期されるとここに表示されます</p>
+              </div>
+            </article>
           </div>
         </div>
+      </section>
+    </main>
+  </div>
 
-        <div class="table-wrap divider-top">
-          <table class="data-table compact">
-            <thead>
-              <tr>
-                <th>時刻</th>
-                <th>アクション</th>
-                <th>経路</th>
-                <th>状態</th>
-              </tr>
-            </thead>
-            <tbody id="command-history-body">
-              <tr><td colspan="4" class="empty-cell">コマンド履歴はまだありません</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </article>
-    </section>
-
-    <!-- Protected Plots + Train Log -->
-    <section class="grid-two">
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>診断プロット（GCS 保存 PNG）</h2>
-            <p class="sheet-sub">学習曲線・混同行列・高確信度誤分類トップ25</p>
-          </div>
-        </div>
-        <div id="plots-gallery" class="plots-grid">
-          <p class="empty-cell">グラフが GCS に同期されるとここに表示されます</p>
-        </div>
-      </article>
-
-      <article class="sheet">
-        <div class="sheet-head">
-          <div>
-            <h2>ライブ train.log（末尾）</h2>
-            <p class="sheet-sub">GCP デーモンによる定期同期ログ</p>
-          </div>
-        </div>
-        <pre id="train-log-pre" class="log-box mono">ログ待機中…</pre>
-      </article>
-    </section>
-
-    <!-- Meta Muse / MCP / OpenAPI Integration -->
-    <section class="sheet" aria-label="Meta Museおよびエージェント連携設定">
-      <div class="sheet-head">
+  <!-- Modal: Meta Muse / MCP / OpenAPI Integration -->
+  <div id="modal-muse" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-muse-title">
+    <div class="modal-backdrop" data-close-modal="modal-muse"></div>
+    <div class="modal-dialog sheet">
+      <div class="card-head-compact">
         <div>
-          <h2>Meta Muse / OpenAPI / MCP 連携情報</h2>
-          <p class="sheet-sub">WebMCP 対応ブラウザ、Meta Muse（Browser / Custom Connector / Remote MCP）、または Muse Code / Claude / Gemini から接続できます</p>
+          <h2 id="modal-muse-title">Meta Muse / OpenAPI / MCP 連携 &amp; 自動再始動設定</h2>
+          <span id="webmcp-status" class="meta-mono mono">WebMCP: checking…</span>
         </div>
-        <span id="webmcp-status" class="meta-mono mono">WebMCP: checking…</span>
+        <button type="button" class="btn btn-ghost" data-close-modal="modal-muse">閉じる</button>
       </div>
-      <div class="integration-grid">
+
+      <div class="modal-grid">
         <div>
-          <div class="code-label">OpenAPI スキーマ URL（Muse Custom Connector / GPT Actions 用）</div>
+          <div class="code-label">OpenAPI スキーマ URL（Muse Custom Connector 用）</div>
           <div class="copy-row">
             <code id="code-openapi-url" class="mono"></code>
             <button type="button" class="btn btn-ghost btn-copy" data-target="code-openapi-url">コピー</button>
           </div>
 
-          <div class="code-label">curl テスト例（REST API）</div>
+          <div class="code-label">curl テスト例（Watchdog チェック）</div>
           <div class="copy-row">
             <code id="code-curl-example" class="mono"></code>
             <button type="button" class="btn btn-ghost btn-copy" data-target="code-curl-example">コピー</button>
           </div>
+
+          <div class="code-label">Muse へ送る監視・再始動プロンプト</div>
+          <div class="copy-row">
+            <pre id="code-muse-prompt" class="code-block mono"></pre>
+            <button type="button" class="btn btn-ghost btn-copy" data-target="code-muse-prompt">コピー</button>
+          </div>
         </div>
+
         <div>
-          <div class="code-label">Streamable HTTP MCP 設定 JSON（Remote MCP 対応クライアント用）</div>
+          <div class="code-label">Streamable HTTP MCP 設定 JSON（Muse / Claude / Antigravity 用）</div>
           <div class="copy-row">
             <pre id="code-mcp-config" class="code-block mono"></pre>
             <button type="button" class="btn btn-ghost btn-copy" data-target="code-mcp-config">コピー</button>
           </div>
         </div>
       </div>
-    </section>
-  </main>
+    </div>
+  </div>
+
+  <!-- Modal: Plot Lightbox -->
+  <div id="modal-plot" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-plot-title">
+    <div class="modal-backdrop" data-close-modal="modal-plot"></div>
+    <div class="modal-dialog modal-plot-dialog sheet">
+      <div class="card-head-compact">
+        <h2 id="modal-plot-title" class="mono">plot.png</h2>
+        <button type="button" class="btn btn-ghost" data-close-modal="modal-plot">閉じる</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" src="" alt="拡大プロット" />
+      </div>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

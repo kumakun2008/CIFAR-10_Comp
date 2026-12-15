@@ -41,6 +41,7 @@ sys.path.insert(0, str(REPO_ROOT / 'web'))
 import jupyter_remote_runner as jrr  # noqa: E402
 import run_with_gpussh as rwg  # noqa: E402
 from app.analyzer import run_gemini_analysis  # noqa: E402
+from app.log_parser import parse_live_telemetry, send_recovery_webhook  # noqa: E402
 from app.store import ArtifactStore  # noqa: E402
 
 TRAIN_SCRIPT = REPO_ROOT / 'scripts' / 'train_cifar10_998.py'
@@ -450,6 +451,114 @@ class GcpAgentDaemon:
             })
             self.store.write_json('analysis/auto_loop_history.json', history)
 
+    def maybe_run_watchdog(self) -> None:
+        live_status = self.store.read_json('live_status.json') or {}
+        train_status = self.store.read_json('train_status.json') or (live_status.get('train_status') or {})
+        commands = self.store.list_commands(limit=15)
+        cfg = self.store.get_config()
+        daemon_state = self.store.read_json('control/daemon_state.json') or {}
+
+        telemetry = parse_live_telemetry(
+            live_status,
+            train_status,
+            live_status.get('log_tail') or [],
+            commands=commands,
+            stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
+            recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
+        )
+
+        if telemetry['health_state'] == 'COMPLETED':
+            if int(cfg.get('auto_recoveries_executed', 0)) > 0:
+                self.store.update_config({'auto_recoveries_executed': 0})
+            return
+
+        if not telemetry['needs_recovery']:
+            return
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        incident_key = f"{telemetry['health_state']}|{telemetry['last_heartbeat_utc']}"
+        webhook_url = (
+            cfg.get('recovery_webhook_url')
+            or self.args.webhook_url
+            or os.environ.get('WEBHOOK_URL', '')
+        ).strip()
+
+        alert_obj = self.store.read_json('control/alerts/latest_alert.json')
+        if not isinstance(alert_obj, dict):
+            alert_obj = {}
+
+        if incident_key != daemon_state.get('last_alert_key'):
+            alert_obj = {
+                'timestamp': now_iso,
+                'incident_key': incident_key,
+                'health_state': telemetry['health_state'],
+                'health_label': telemetry['health_label'],
+                'activity_label': telemetry['activity_label'],
+                'reason': telemetry['recovery_reason'],
+                'last_heartbeat_utc': telemetry['last_heartbeat_utc'],
+                'recommended_command': telemetry['recommended_command'],
+                'auto_recovered': False,
+                'recovery_command_id': None,
+            }
+            self.store.write_json('control/alerts/latest_alert.json', alert_obj)
+            daemon_state['last_alert_key'] = incident_key
+            daemon_state['last_alert_at'] = now_iso
+            self.store.write_json('control/daemon_state.json', daemon_state)
+            print(f"[Watchdog] Alert recorded: {telemetry['health_state']} | {telemetry['recovery_reason']}", flush=True)
+
+            if webhook_url:
+                msg = (
+                    f"[CIFAR-10 Watchdog] 学習停止を検知しました\n"
+                    f"状態: {telemetry['health_label']} / {telemetry['activity_label']}\n"
+                    f"理由: {telemetry['recovery_reason']}\n"
+                    f"最終更新: {telemetry['last_heartbeat_utc'] or '-'} ({telemetry['stale_age_label']})"
+                )
+                ok_wh, detail_wh = send_recovery_webhook(webhook_url, {
+                    'event': 'training_stalled',
+                    'content': msg,
+                    'text': msg,
+                    'alert': alert_obj,
+                })
+                print(f'[Watchdog] Stall webhook result: ok={ok_wh} ({detail_wh})', flush=True)
+
+        rec_count = int(cfg.get('auto_recoveries_executed', 0))
+        max_rec = int(cfg.get('max_auto_recoveries', 5))
+        if (
+            cfg.get('auto_recover_enabled')
+            and rec_count < max_rec
+            and telemetry.get('can_auto_recover')
+            and telemetry.get('recommended_command')
+        ):
+            rec_cmd = telemetry['recommended_command']
+            print(
+                f"[Watchdog] Auto-recovering via {rec_cmd['action']} ({rec_count + 1}/{max_rec})...",
+                flush=True,
+            )
+            queued = self.store.enqueue_command(
+                action=rec_cmd['action'],
+                params=rec_cmd['params'],
+                source='watchdog',
+            )
+            self.store.update_config({'auto_recoveries_executed': rec_count + 1})
+            alert_obj['auto_recovered'] = True
+            alert_obj['recovery_command_id'] = queued['id']
+            alert_obj['recovered_at'] = now_iso
+            self.store.write_json('control/alerts/latest_alert.json', alert_obj)
+
+            if webhook_url:
+                msg = (
+                    f"[CIFAR-10 Watchdog] 自動復旧コマンドを投入しました ({rec_count + 1}/{max_rec})\n"
+                    f"アクション: {queued['action']} (force_retrain=False) | ID: {queued['id']}"
+                )
+                ok_wh, detail_wh = send_recovery_webhook(webhook_url, {
+                    'event': 'watchdog_recovered',
+                    'content': msg,
+                    'text': msg,
+                    'alert': alert_obj,
+                    'command': queued,
+                })
+                print(f'[Watchdog] Recovery webhook result: ok={ok_wh} ({detail_wh})', flush=True)
+
     def run(self) -> int:
         print(
             f'[Daemon] Starting CIFAR-10 GCP Agent Daemon | store={self.store.mode} '
@@ -468,6 +577,7 @@ class GcpAgentDaemon:
                     self.last_status_sync = time.monotonic()
 
                 self.process_pending_commands()
+                self.maybe_run_watchdog()
                 self.maybe_run_completion_loop()
                 # Execute any auto-loop command enqueued by maybe_run_completion_loop on the same pass in --once mode
                 if self.args.once:
