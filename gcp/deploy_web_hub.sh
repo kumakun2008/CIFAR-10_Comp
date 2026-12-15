@@ -37,37 +37,79 @@ echo "  GEMINI_MODEL  : ${GEMINI_MODEL}"
 echo "  GEMINI_API_KEY: $(if [[ -n "${GEMINI_API_KEY}" ]]; then echo 'configured'; else echo 'not set (deterministic analyzer mode)'; fi)"
 echo ""
 
-echo "[1/3] Enabling Cloud Run & Cloud Build APIs (if needed)..."
+echo "[1/4] Enabling Cloud Run & Cloud Build APIs (if needed)..."
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com --project="${PROJECT_ID}"
+
+PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+COMPUTE_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+
+echo "[2/4] Ensuring IAM permissions for Cloud Build & Storage (${COMPUTE_SA})..."
+EXISTING_POLICY_PAIRS="$(
+  gcloud projects get-iam-policy "${PROJECT_ID}" \
+    --flatten="bindings[].members" \
+    --filter="bindings.members:serviceAccount:${COMPUTE_SA}" \
+    --format="value(bindings.role)" 2>/dev/null || true
+)"
+IAM_CHANGED=0
+for ROLE in \
+  "roles/cloudbuild.builds.builder" \
+  "roles/storage.objectAdmin" \
+  "roles/artifactregistry.writer" \
+  "roles/logging.logWriter"
+do
+  if ! grep -Fxq "${ROLE}" <<<"${EXISTING_POLICY_PAIRS}"; then
+    echo "  Granting ${ROLE} to ${COMPUTE_SA}..."
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${COMPUTE_SA}" \
+      --role="${ROLE}" \
+      --condition=None \
+      --quiet >/dev/null
+    IAM_CHANGED=1
+  fi
+done
+if [[ "${IAM_CHANGED}" == "1" ]]; then
+  echo "  Waiting 10s for IAM propagation before starting Cloud Build..."
+  sleep 10
+fi
 
 ENV_VARS="GCS_BUCKET=${GCS_BUCKET},DASHBOARD_API_KEY=${DASHBOARD_API_KEY},GEMINI_MODEL=${GEMINI_MODEL}"
 if [[ -n "${GEMINI_API_KEY}" ]]; then
   ENV_VARS="${ENV_VARS},GEMINI_API_KEY=${GEMINI_API_KEY}"
 fi
 
-echo "[2/3] Building & deploying Cloud Run service (${SERVICE_NAME})..."
+echo "[3/4] Building & deploying Cloud Run service (${SERVICE_NAME})..."
 gcloud run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --source="${REPO_ROOT}/web" \
   --region="${REGION}" \
   --platform="managed" \
-  --allow-unauthenticated \
+  --no-allow-unauthenticated \
   --memory="512Mi" \
   --cpu="1" \
   --min-instances="0" \
   --max-instances="2" \
-  --set-env-vars="${ENV_VARS}"
+  --set-env-vars="${ENV_VARS}" \
+  --quiet
 
-echo "[3/3] Granting Cloud Run service account access to ${GCS_BUCKET}..."
+echo "[4/4] Configuring GCS bucket access & Cloud Run invoker policy..."
 BUCKET_ROOT="gs://$(echo "${GCS_BUCKET#gs://}" | cut -d'/' -f1)"
 SA_EMAIL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(spec.template.spec.serviceAccountName)' 2>/dev/null || true)"
 if [[ -z "${SA_EMAIL}" ]]; then
-  PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
-  SA_EMAIL="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+  SA_EMAIL="${COMPUTE_SA}"
 fi
 gcloud storage buckets add-iam-policy-binding "${BUCKET_ROOT}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/storage.objectAdmin" >/dev/null
+
+PUBLIC_ACCESS=0
+if gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --member="allUsers" \
+  --role="roles/run.invoker" \
+  --quiet >/dev/null 2>&1; then
+  PUBLIC_ACCESS=1
+fi
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
 
@@ -85,6 +127,14 @@ else
   echo "  API Key        : (指定された DASHBOARD_API_KEY を使用)"
 fi
 echo ""
-echo "  (任意) Firebase Hosting ドメイン (*.web.app) を被せる場合:"
-echo "    cd ${REPO_ROOT}/web && firebase init hosting && firebase deploy --only hosting"
+if [[ "${PUBLIC_ACCESS}" == "1" ]]; then
+  echo "  Access Mode    : Public HTTPS (protected by DASHBOARD_API_KEY)"
+else
+  echo "  [Note] 組織ポリシー (iam.allowedPolicyMemberDomains) により allUsers 公開が制限されています。"
+  echo "  次のいずれかで安全にアクセスできます:"
+  echo "    1. Cloud Shell / ローカルからプロキシ経由で開く:"
+  echo "       gcloud run services proxy ${SERVICE_NAME} --project=${PROJECT_ID} --region=${REGION} --port=8080"
+  echo "    2. Firebase Hosting を被せる:"
+  echo "       cd ${REPO_ROOT}/web && firebase init hosting && firebase deploy --only hosting"
+fi
 echo "========================================================================"
