@@ -570,11 +570,39 @@ def remove_resume_checkpoint(filename: str) -> None:
                 pass
 
 
-def load_checkpoint_safe(path: str, map_location, weights_only: bool = True):
+def load_checkpoint_safe(path: str, map_location, weights_only: bool = True, mmap: bool = False):
+    kwargs = {'map_location': map_location}
+    if mmap and (map_location == 'cpu' or map_location == torch.device('cpu')):
+        kwargs['mmap'] = True
     try:
-        return torch.load(path, map_location=map_location, weights_only=weights_only)
-    except TypeError:
-        return torch.load(path, map_location=map_location)
+        return torch.load(path, weights_only=weights_only, **kwargs)
+    except (TypeError, RuntimeError):
+        kwargs.pop('mmap', None)
+        try:
+            return torch.load(path, weights_only=weights_only, **kwargs)
+        except TypeError:
+            return torch.load(path, **kwargs)
+
+
+def _load_optimizer_state_low_ram(optimizer, opt_state, target_device: torch.device) -> None:
+    """Move non-scalar optimizer moment tensors (exp_avg/exp_avg_sq) to GPU before
+    optimizer.load_state_dict() so PyTorch's internal deepcopy uses GPU VRAM instead of
+    spiking container CPU RAM."""
+    if target_device.type == 'cuda' and isinstance(opt_state, dict) and isinstance(opt_state.get('state'), dict):
+        state_dict = opt_state['state']
+        for pid in list(state_dict.keys()):
+            entry = state_dict[pid]
+            if isinstance(entry, dict):
+                for k in list(entry.keys()):
+                    v = entry[k]
+                    if torch.is_tensor(v) and v.device.type == 'cpu' and v.ndim > 0:
+                        entry[k] = v.to(target_device, non_blocking=False)
+    optimizer.load_state_dict(opt_state)
+    if isinstance(opt_state, dict):
+        opt_state.clear()
+    gc.collect()
+    if target_device.type == 'cuda':
+        torch.cuda.empty_cache()
 
 
 # ==============================================================================
@@ -1663,8 +1691,11 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
 
         resume_path = None if FORCE_RETRAIN else find_resume_checkpoint(val_resume_name)
         if resume_path is not None:
-            resume_ckpt = load_checkpoint_safe(resume_path, map_location='cpu', weights_only=False)
-            model.load_state_dict(resume_ckpt['model'])
+            sz_gb = os.path.getsize(resume_path) / (1024 ** 3)
+            print(f"[Phase 1 Resume] Loading {os.path.basename(resume_path)} ({sz_gb:.2f} GB, mmap=True)...", flush=True)
+            resume_ckpt = load_checkpoint_safe(resume_path, map_location='cpu', weights_only=False, mmap=True)
+            model.load_state_dict(resume_ckpt.pop('model'))
+            gc.collect()
             history = resume_ckpt['history']
             best_valid_acc = resume_ckpt['best_valid_acc']
             best_valid_loss = resume_ckpt.get('best_valid_loss', float('inf'))
@@ -1761,14 +1792,18 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
         scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
         if resume_ckpt is not None and resume_ckpt.get('ft_epoch', -1) >= 0:
-            val_ema.ema.load_state_dict(resume_ckpt['ema'])
+            val_ema.ema.load_state_dict(resume_ckpt.pop('ema'))
             val_ema.num_updates = resume_ckpt.get('ema_num_updates', 0)
-            optimizer.load_state_dict(resume_ckpt['optimizer'])
+            gc.collect()
+            opt_state = resume_ckpt.pop('optimizer')
+            _load_optimizer_state_low_ram(optimizer, opt_state, device)
+            del opt_state
             _sync_optimizer_channels_last(optimizer, model)
-            scheduler.load_state_dict(resume_ckpt['scheduler'])
+            scheduler.load_state_dict(resume_ckpt.pop('scheduler'))
             if use_scaler and resume_ckpt.get('scaler') is not None:
-                scaler.load_state_dict(resume_ckpt['scaler'])
+                scaler.load_state_dict(resume_ckpt.pop('scaler'))
         if resume_ckpt is not None:
+            resume_ckpt.clear()
             del resume_ckpt
             resume_ckpt = None
             gc.collect()
@@ -1832,6 +1867,7 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
                     'best_valid_loss': best_valid_loss,
                     'best_epoch': best_epoch,
                 }, val_resume_name)
+                gc.collect()
 
                 ep_mins, ep_secs = epoch_time(ep_start, time.monotonic())
                 tag = f' [Cooldown{" HiRes" if ep_img_size >= 336 else ""}]' if in_cooldown else ''
@@ -1913,8 +1949,11 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
 
         resume_path = None if FORCE_RETRAIN else find_resume_checkpoint(resume_name)
         if resume_path is not None:
-            resume_ckpt = load_checkpoint_safe(resume_path, map_location='cpu', weights_only=False)
-            model.load_state_dict(resume_ckpt['model'])
+            sz_gb = os.path.getsize(resume_path) / (1024 ** 3)
+            print(f"[Phase 2 Resume] Loading {os.path.basename(resume_path)} ({sz_gb:.2f} GB, mmap=True)...", flush=True)
+            resume_ckpt = load_checkpoint_safe(resume_path, map_location='cpu', weights_only=False, mmap=True)
+            model.load_state_dict(resume_ckpt.pop('model'))
+            gc.collect()
             resume_stage = resume_ckpt.get('stage', 'ft')
             start_ft_epoch = resume_ckpt['ft_epoch'] + 1
             print(f"[Phase 2 Resume] {spec['short_name']}: Stage={resume_stage}, Epoch {start_ft_epoch+2}/{total_ep_display} から再開します", flush=True)
@@ -1981,14 +2020,18 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
         scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
         if resume_ckpt is not None and resume_ckpt.get('ft_epoch', -1) >= 0:
-            ema.ema.load_state_dict(resume_ckpt['ema'])
+            ema.ema.load_state_dict(resume_ckpt.pop('ema'))
             ema.num_updates = resume_ckpt.get('ema_num_updates', 0)
-            optimizer.load_state_dict(resume_ckpt['optimizer'])
+            gc.collect()
+            opt_state = resume_ckpt.pop('optimizer')
+            _load_optimizer_state_low_ram(optimizer, opt_state, device)
+            del opt_state
             _sync_optimizer_channels_last(optimizer, model)
-            scheduler.load_state_dict(resume_ckpt['scheduler'])
+            scheduler.load_state_dict(resume_ckpt.pop('scheduler'))
             if use_scaler and resume_ckpt.get('scaler') is not None:
-                scaler.load_state_dict(resume_ckpt['scaler'])
+                scaler.load_state_dict(resume_ckpt.pop('scaler'))
         if resume_ckpt is not None:
+            resume_ckpt.clear()
             del resume_ckpt
             resume_ckpt = None
             gc.collect()
@@ -2033,6 +2076,7 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
                     'scheduler': scheduler.state_dict(),
                     'scaler': scaler.state_dict() if use_scaler else None,
                 }, resume_name)
+                gc.collect()
 
                 ep_mins, ep_secs = epoch_time(ep_start, time.monotonic())
                 tag = f' [Cooldown{" HiRes" if ep_img_size >= 336 else ""}]' if in_cooldown else ''
