@@ -86,24 +86,32 @@ WEBHOOK_URL="https://discord.com/api/webhooks/..."
 
 ---
 
-## Step 3: `gpu.aimpast.com` への疎通・GPU・ディスク確認
+## Step 3: `gpu.aimpast.com` への接続・疎通確認（`gpussh.py` 自動連携）
+
+学校の `gpussh.py` を使って都度トークン付き Jupyter URL を発行する構成では、[run_with_gpussh.py](scripts/run_with_gpussh.py) を使うと `gpussh.py` のダウンロード〜トークン URL 自動取得〜`.env` 更新〜学習監視まで全自動化できます。
 
 ```bash
 source .venv/bin/activate
-python3 scripts/jupyter_remote_runner.py check
+
+# 1. 初回のみ: gpussh.py を自動取得してログイン（SSH ホスト鍵認証）
+python3 scripts/run_with_gpussh.py login
+
+# 2. 疎通・GPU・ディスク確認（裏で gpussh.py colab を叩いて URL を自動取得します）
+python3 scripts/run_with_gpussh.py check
+
+# 3. 学習起動 + 常駐監視 + 完了後自動回収（tmux 内で実行すれば PC を閉じても継続）
+tmux new -s cifar10 'source .venv/bin/activate && python3 scripts/run_with_gpussh.py run'
 ```
 
-ここで以下が表示されれば接続完了です：
-- `Jupyter API OK`
-- `GPU`: RTX 3090 等と VRAM・使用率
-- `Work Dir`: `/content/persistent`（永続領域を自動検出）
-- `CIFAR-10`: `/content/data/cifar-10-batches-py` 等のキャッシュ状況
+- Phase 1 のみ短縮実行（約 5.5〜6.5 時間）する場合：`python3 scripts/run_with_gpussh.py run --phase1-only`
+- 任意タイミングで進捗確認 / 回収 / 停止：
+  ```bash
+  python3 scripts/run_with_gpussh.py status
+  python3 scripts/run_with_gpussh.py pull
+  python3 scripts/run_with_gpussh.py stop
+  ```
 
-テストとして、学習を走らせずにリモート環境と設定だけ検証する `--dry-run` も実行できます：
-
-```bash
-python3 scripts/jupyter_remote_runner.py start --dry-run
-```
+（※ 固定の Jupyter URL をすでに持っている場合は、`.env` の `JUPYTER_RUNTIME_URL` に設定して直接 `python3 scripts/jupyter_remote_runner.py check` を実行することもできます。）
 
 ---
 

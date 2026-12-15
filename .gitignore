@@ -1,7 +1,10 @@
-# Secrets / Environment
+# Secrets / Environment / School GPU Client
 .env
 .env.*
 !.env.example
+.gpussh/
+gpussh.py
+gpussh.ps1
 
 # Python / Virtualenv
 .venv/

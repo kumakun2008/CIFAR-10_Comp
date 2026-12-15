@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""
+Automatic gpussh.py + Jupyter Remote Runner Launcher for GCP VM -> gpu.aimpast.com
+
+Automates:
+  1. Downloading https://gpu.aimpast.com/client/gpussh.py (if missing)
+  2. Running `gpussh.py login` (first-time interactive authentication)
+  3. Launching `gpussh.py colab` inside the GCP VM, auto-extracting the issued
+     tokenized Jupyter URL (e.g. http://localhost:8888/?token=...),
+     updating .env automatically, and running jupyter_remote_runner.py
+     (`check`, `start`, `watch`, `status`, `pull`, `stop`, or full `run`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GPUSSH_URL = 'https://gpu.aimpast.com/client/gpussh.py'
+DEFAULT_GPUSSH_PATH = REPO_ROOT / '.gpussh' / 'gpussh.py'
+RUNNER_SCRIPT = REPO_ROOT / 'scripts' / 'jupyter_remote_runner.py'
+
+ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+URL_TOKEN_RE = re.compile(r'(https?://[^\s\'"<>]+?[?&]token=[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+)')
+
+
+def mask_url(url: str) -> str:
+    return re.sub(r'([?&]token=)[^&\s]+', r'\1***', url)
+
+
+def ensure_gpussh_script(script_path: Path, download_url: str) -> Path:
+    if script_path.is_file() and script_path.stat().st_size > 0:
+        return script_path
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f'[gpussh] Downloading {download_url} -> {script_path} ...', flush=True)
+    req = urllib.request.Request(download_url, headers={'User-Agent': 'cifar10-gcp-runner/1.0'})
+    tmp_path = script_path.with_suffix('.py.part')
+    with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, 'wb') as out_f:
+        out_f.write(resp.read())
+    os.replace(tmp_path, script_path)
+    os.chmod(script_path, 0o700)
+    print(f'[gpussh] Saved {script_path} ({script_path.stat().st_size} bytes)', flush=True)
+    return script_path
+
+
+def update_env_jupyter_url(env_path: Path, jupyter_url: str) -> None:
+    lines: list[str] = []
+    replaced = False
+    if env_path.is_file():
+        for raw in env_path.read_text(encoding='utf-8').splitlines():
+            if raw.lstrip().startswith('JUPYTER_RUNTIME_URL='):
+                lines.append(f'JUPYTER_RUNTIME_URL="{jupyter_url}"')
+                replaced = True
+            else:
+                lines.append(raw)
+    if not replaced:
+        lines.append(f'JUPYTER_RUNTIME_URL="{jupyter_url}"')
+    tmp = env_path.with_suffix(env_path.suffix + '.tmp')
+    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, env_path)
+
+
+class GpuSshColabTunnel:
+    """Manages `python3 gpussh.py colab` process and captures the issued Jupyter URL."""
+
+    def __init__(self, gpussh_path: Path, colab_subcmd: str = 'colab', extra_args: list[str] | None = None):
+        self.gpussh_path = gpussh_path
+        self.colab_subcmd = colab_subcmd
+        self.extra_args = extra_args or []
+        self.proc: subprocess.Popen[str] | None = None
+        self.detected_url: str | None = None
+        self._found_event = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self._recent_lines: list[str] = []
+
+    def start_and_wait_url(self, timeout: int = 120) -> str:
+        cmd = [sys.executable, '-u', str(self.gpussh_path), self.colab_subcmd] + self.extra_args
+        print(f'[gpussh] Launching: {" ".join(cmd)}', flush=True)
+        env = dict(os.environ)
+        env['PYTHONUNBUFFERED'] = '1'
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.gpussh_path.parent),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+
+        def _reader() -> None:
+            assert self.proc is not None and self.proc.stdout is not None
+            for line in self.proc.stdout:
+                clean = ANSI_ESCAPE_RE.sub('', line.rstrip('\r\n'))
+                self._recent_lines.append(clean)
+                if len(self._recent_lines) > 50:
+                    self._recent_lines.pop(0)
+                masked = mask_url(clean)
+                print(f'  [gpussh] {masked}', flush=True)
+                if not self._found_event.is_set():
+                    m = URL_TOKEN_RE.search(clean)
+                    if m:
+                        self.detected_url = m.group(1).rstrip('.,;)')
+                        self._found_event.set()
+
+        self._reader_thread = threading.Thread(target=_reader, daemon=True)
+        self._reader_thread.start()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._found_event.wait(timeout=0.5):
+                assert self.detected_url is not None
+                # Give Jupyter / SSH port forward a brief moment to accept connections
+                time.sleep(2.0)
+                print(f'[gpussh] Captured Jupyter URL: {mask_url(self.detected_url)}', flush=True)
+                return self.detected_url
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                tail = '\n'.join(self._recent_lines[-15:])
+                raise RuntimeError(
+                    f'`gpussh.py {self.colab_subcmd}` exited with code {rc} before issuing a Jupyter URL.\n'
+                    f'初回ログインが未完了の場合は先に以下を実行してください:\n'
+                    f'  python3 scripts/run_with_gpussh.py login\n'
+                    f'--- Output ---\n{tail}'
+                )
+
+        self.stop()
+        tail = '\n'.join(self._recent_lines[-15:])
+        raise TimeoutError(
+            f'Timed out ({timeout}s) waiting for tokenized Jupyter URL from `gpussh.py {self.colab_subcmd}`.\n'
+            f'--- Output ---\n{tail}'
+        )
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+        self.proc = None
+
+
+def run_runner(env_path: Path, url: str, subcmd: list[str], extra_global: list[str] | None = None) -> int:
+    cmd = [
+        sys.executable,
+        '-u',
+        str(RUNNER_SCRIPT),
+        '--env-file',
+        str(env_path),
+        '--url',
+        url,
+    ] + (extra_global or []) + subcmd
+    return subprocess.call(cmd)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        description='Run CIFAR-10 remote training via gpussh.py (gpu.aimpast.com) from a GCP VM'
+    )
+    p.add_argument(
+        'action',
+        choices=['login', 'check', 'start', 'run', 'status', 'pull', 'stop', 'ssh'],
+        help=(
+            'login=初回認証, check=疎通＆GPU確認, start=学習起動のみ, '
+            'run=起動＋常駐監視＋自動回収(推奨), status/pull/stop=操作, ssh=対話SSH'
+        ),
+    )
+    p.add_argument('--gpussh-path', default=str(DEFAULT_GPUSSH_PATH), help='Local path to gpussh.py')
+    p.add_argument('--gpussh-url', default=DEFAULT_GPUSSH_URL, help='Download URL for gpussh.py')
+    p.add_argument('--env-file', default=str(REPO_ROOT / '.env'), help='Path to .env file to auto-update')
+    p.add_argument('--url-timeout', type=int, default=120, help='Seconds to wait for gpussh.py colab URL')
+    p.add_argument('--insecure', action='store_true', help='Pass --insecure to jupyter_remote_runner.py')
+    p.add_argument('--remote-work-dir', default='', help='Optional remote work dir override')
+
+    # Training / watch options
+    p.add_argument('--phase1-only', action='store_true', help='Skip Phase 2 (50k full retrain)')
+    p.add_argument('--models', default='all', help='Model subset: all or dinov2,eva02,siglip2,convnext')
+    p.add_argument('--force-retrain', action='store_true', help='Ignore saved checkpoints')
+    p.add_argument('--dry-run', action='store_true', help='Validate config without training')
+    p.add_argument('--interval', type=int, default=60, help='Watch polling interval in seconds')
+    p.add_argument('--output-dir', default=str(REPO_ROOT / 'remote_outputs'), help='Local dir for pulled outputs')
+    p.add_argument('--include-weights', action='store_true', help='Also download .pt weights on pull/run')
+    p.add_argument('--gcs-bucket', default='', help='Optional GCS bucket URI (gs://...)')
+    p.add_argument('--webhook-url', default='', help='Optional Discord/Slack webhook URL')
+    p.add_argument('--tunnel-retries', type=int, default=3, help='Auto-reconnect tunnel attempts during `run`')
+    args = p.parse_args()
+
+    gpussh_path = ensure_gpussh_script(Path(args.gpussh_path), args.gpussh_url)
+    env_path = Path(args.env_file)
+
+    if args.action in ('login', 'ssh'):
+        return subprocess.call([sys.executable, str(gpussh_path), args.action], cwd=str(gpussh_path.parent))
+
+    extra_global: list[str] = []
+    if args.insecure:
+        extra_global.append('--insecure')
+    if args.remote_work_dir:
+        extra_global.extend(['--remote-work-dir', args.remote_work_dir])
+
+    train_flags: list[str] = []
+    if args.phase1_only:
+        train_flags.append('--phase1-only')
+    if args.models and args.models != 'all':
+        train_flags.extend(['--models', args.models])
+    if args.force_retrain:
+        train_flags.append('--force-retrain')
+    if args.dry_run:
+        train_flags.append('--dry-run')
+
+    def _run_with_tunnel_once() -> int:
+        tunnel = GpuSshColabTunnel(gpussh_path)
+        try:
+            url = tunnel.start_and_wait_url(timeout=args.url_timeout)
+            update_env_jupyter_url(env_path, url)
+            print(f'[gpussh] Updated JUPYTER_RUNTIME_URL in {env_path}', flush=True)
+
+            if args.action == 'check':
+                return run_runner(env_path, url, ['check'], extra_global)
+            if args.action == 'status':
+                return run_runner(env_path, url, ['status'], extra_global)
+            if args.action == 'stop':
+                return run_runner(env_path, url, ['stop'], extra_global)
+            if args.action == 'pull':
+                cmd = ['pull', '--output-dir', args.output_dir]
+                if args.include_weights:
+                    cmd.append('--include-weights')
+                if args.gcs_bucket:
+                    cmd.extend(['--gcs-bucket', args.gcs_bucket])
+                return run_runner(env_path, url, cmd, extra_global)
+            if args.action == 'start':
+                return run_runner(env_path, url, ['start'] + train_flags, extra_global)
+            if args.action == 'run':
+                rc = run_runner(env_path, url, ['check'], extra_global)
+                if rc != 0:
+                    return rc
+                rc = run_runner(env_path, url, ['start'] + train_flags, extra_global)
+                if rc != 0 or args.dry_run:
+                    return rc
+                watch_cmd = [
+                    'watch',
+                    '--interval', str(args.interval),
+                    '--output-dir', args.output_dir,
+                ] + train_flags
+                if args.include_weights:
+                    watch_cmd.append('--include-weights')
+                if args.gcs_bucket:
+                    watch_cmd.extend(['--gcs-bucket', args.gcs_bucket])
+                if args.webhook_url:
+                    watch_cmd.extend(['--webhook-url', args.webhook_url])
+                return run_runner(env_path, url, watch_cmd, extra_global)
+            return 1
+        finally:
+            tunnel.stop()
+
+    if args.action == 'run':
+        for attempt in range(1, max(1, args.tunnel_retries) + 1):
+            try:
+                rc = _run_with_tunnel_once()
+                if rc == 0:
+                    return 0
+                print(f'[run_with_gpussh] Attempt {attempt}/{args.tunnel_retries} exited with code {rc}', flush=True)
+            except Exception as e:
+                print(f'[run_with_gpussh] Attempt {attempt}/{args.tunnel_retries} failed: {e}', flush=True)
+            if attempt < args.tunnel_retries:
+                print('[run_with_gpussh] Reconnecting gpussh tunnel in 15s...', flush=True)
+                time.sleep(15)
+        return 1
+
+    return _run_with_tunnel_once()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
