@@ -17,10 +17,12 @@ import argparse
 import os
 import re
 import signal
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -68,6 +70,51 @@ def update_env_jupyter_url(env_path: Path, jupyter_url: str) -> None:
     tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     os.chmod(tmp, 0o600)
     os.replace(tmp, env_path)
+
+
+def _get_live_env_url(env_path: Path, insecure: bool = False) -> str | None:
+    """Return JUPYTER_RUNTIME_URL from .env if a live Jupyter server responds 200 on GET /api."""
+    if not env_path.is_file():
+        return None
+    raw_url = ''
+    for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        if k.strip() == 'JUPYTER_RUNTIME_URL':
+            raw_url = v.strip().strip('"').strip("'")
+            break
+    if not raw_url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        token = qs.get('token', [''])[0]
+        path = parsed.path or ''
+        for suffix in ('/lab', '/tree', '/notebooks', '/terminals', '/api', '/login'):
+            idx = path.find(suffix)
+            if idx != -1:
+                path = path[:idx]
+                break
+        base_url = f"{parsed.scheme}://{parsed.netloc}{path.rstrip('/')}"
+        api_url = f'{base_url}/api'
+        if token:
+            api_url = f"{api_url}?token={urllib.parse.quote(token, safe='')}"
+        headers = {'Authorization': f'token {token}'} if token else {}
+        ctx = ssl.create_default_context()
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(api_url, headers=headers, method='GET')
+        with urllib.request.urlopen(req, timeout=3, context=ctx) as resp:
+            if resp.status == 200:
+                return raw_url
+    except Exception:
+        return None
+    return None
 
 
 class GpuSshColabTunnel:
@@ -150,22 +197,52 @@ class GpuSshColabTunnel:
             return
         if self.proc.poll() is None:
             try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                pgid = os.getpgid(self.proc.pid)
             except Exception:
-                try:
-                    self.proc.terminate()
-                except Exception:
-                    pass
+                pgid = None
+
+            # Send SIGINT first so `gpussh.py colab` cleanly releases the GPU slot
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGINT)
+                else:
+                    self.proc.send_signal(signal.SIGINT)
+            except Exception:
+                pass
             try:
                 self.proc.wait(timeout=5)
+                self.proc = None
+                return
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-                except Exception:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
+                pass
+
+            # Fallback to SIGTERM
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    self.proc.terminate()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=3)
+                self.proc = None
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
+            # Final fallback to SIGKILL
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
         self.proc = None
 
 
@@ -198,6 +275,7 @@ def main() -> int:
     p.add_argument('--gpussh-url', default=DEFAULT_GPUSSH_URL, help='Download URL for gpussh.py')
     p.add_argument('--env-file', default=str(REPO_ROOT / '.env'), help='Path to .env file to auto-update')
     p.add_argument('--url-timeout', type=int, default=120, help='Seconds to wait for gpussh.py colab URL')
+    p.add_argument('--new-tunnel', action='store_true', help='Force launching a new gpussh.py colab tunnel instead of reusing an active .env tunnel')
     p.add_argument('--insecure', action='store_true', help='Pass --insecure to jupyter_remote_runner.py')
     p.add_argument('--remote-work-dir', default='', help='Optional remote work dir override')
 
@@ -236,48 +314,62 @@ def main() -> int:
     if args.dry_run:
         train_flags.append('--dry-run')
 
+    def _dispatch_action(url: str) -> int:
+        if args.action == 'check':
+            return run_runner(env_path, url, ['check'], extra_global)
+        if args.action == 'status':
+            return run_runner(env_path, url, ['status'], extra_global)
+        if args.action == 'stop':
+            return run_runner(env_path, url, ['stop'], extra_global)
+        if args.action == 'pull':
+            cmd = ['pull', '--output-dir', args.output_dir]
+            if args.include_weights:
+                cmd.append('--include-weights')
+            if args.gcs_bucket:
+                cmd.extend(['--gcs-bucket', args.gcs_bucket])
+            return run_runner(env_path, url, cmd, extra_global)
+        if args.action == 'start':
+            print(
+                '[Warning] `gpussh.py colab` はコマンド終了時に GPU 割り当てを解放するため、'
+                '無人学習には `tmux` 内で `python3 scripts/run_with_gpussh.py run` を利用してください。',
+                flush=True,
+            )
+            return run_runner(env_path, url, ['start'] + train_flags, extra_global)
+        if args.action == 'run':
+            rc = run_runner(env_path, url, ['check'], extra_global)
+            if rc != 0:
+                return rc
+            rc = run_runner(env_path, url, ['start'] + train_flags, extra_global)
+            if rc != 0 or args.dry_run:
+                return rc
+            watch_cmd = [
+                'watch',
+                '--interval', str(args.interval),
+                '--max-conn-errors', '5',
+                '--output-dir', args.output_dir,
+            ] + train_flags
+            if args.include_weights:
+                watch_cmd.append('--include-weights')
+            if args.gcs_bucket:
+                watch_cmd.extend(['--gcs-bucket', args.gcs_bucket])
+            if args.webhook_url:
+                watch_cmd.extend(['--webhook-url', args.webhook_url])
+            return run_runner(env_path, url, watch_cmd, extra_global)
+        return 1
+
+    if args.action in ('check', 'status', 'pull', 'stop') and not args.new_tunnel:
+        live_url = _get_live_env_url(env_path, insecure=args.insecure)
+        if live_url:
+            print(f'[gpussh] Reusing active tunnel from {env_path}: {mask_url(live_url)}', flush=True)
+            return _dispatch_action(live_url)
+
     def _run_with_tunnel_once() -> int:
         tunnel = GpuSshColabTunnel(gpussh_path)
         try:
             url = tunnel.start_and_wait_url(timeout=args.url_timeout)
             update_env_jupyter_url(env_path, url)
             print(f'[gpussh] Updated JUPYTER_RUNTIME_URL in {env_path}', flush=True)
-
-            if args.action == 'check':
-                return run_runner(env_path, url, ['check'], extra_global)
-            if args.action == 'status':
-                return run_runner(env_path, url, ['status'], extra_global)
-            if args.action == 'stop':
-                return run_runner(env_path, url, ['stop'], extra_global)
-            if args.action == 'pull':
-                cmd = ['pull', '--output-dir', args.output_dir]
-                if args.include_weights:
-                    cmd.append('--include-weights')
-                if args.gcs_bucket:
-                    cmd.extend(['--gcs-bucket', args.gcs_bucket])
-                return run_runner(env_path, url, cmd, extra_global)
-            if args.action == 'start':
-                return run_runner(env_path, url, ['start'] + train_flags, extra_global)
-            if args.action == 'run':
-                rc = run_runner(env_path, url, ['check'], extra_global)
-                if rc != 0:
-                    return rc
-                rc = run_runner(env_path, url, ['start'] + train_flags, extra_global)
-                if rc != 0 or args.dry_run:
-                    return rc
-                watch_cmd = [
-                    'watch',
-                    '--interval', str(args.interval),
-                    '--output-dir', args.output_dir,
-                ] + train_flags
-                if args.include_weights:
-                    watch_cmd.append('--include-weights')
-                if args.gcs_bucket:
-                    watch_cmd.extend(['--gcs-bucket', args.gcs_bucket])
-                if args.webhook_url:
-                    watch_cmd.extend(['--webhook-url', args.webhook_url])
-                return run_runner(env_path, url, watch_cmd, extra_global)
-            return 1
+            return _dispatch_action(url)
         finally:
             tunnel.stop()
 

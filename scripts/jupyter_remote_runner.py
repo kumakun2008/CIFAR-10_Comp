@@ -135,13 +135,18 @@ class JupyterRemoteClient:
             url = f'{url}{sep}token={urllib.parse.quote(self.token, safe="")}'
         return url
 
-    def _ws_url(self, kernel_id: str) -> str:
+    def _ws_url(self, kernel_id: str, session_id: str = '') -> str:
         parsed = urllib.parse.urlsplit(self.base_url)
         ws_scheme = 'wss' if parsed.scheme == 'https' else 'ws'
         base_path = parsed.path.rstrip('/')
         url = f'{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{kernel_id}/channels'
+        params: dict[str, str] = {}
         if self.token:
-            url = f'{url}?token={urllib.parse.quote(self.token, safe="")}'
+            params['token'] = self.token
+        if session_id:
+            params['session_id'] = session_id
+        if params:
+            url = f'{url}?{urllib.parse.urlencode(params)}'
         return url
 
     def _http_request(self, method: str, endpoint: str, json_body: dict[str, Any] | None = None) -> tuple[int, str]:
@@ -210,9 +215,10 @@ class JupyterRemoteClient:
             raise RuntimeError('websocket-client が未インストールです: pip install -r gcp/requirements.txt')
 
         kernel_id = self.start_kernel()
+        session_id = uuid.uuid4().hex
         ws = None
         try:
-            ws_url = self._ws_url(kernel_id)
+            ws_url = self._ws_url(kernel_id, session_id=session_id)
             headers = []
             if self.token:
                 headers.append(f'Authorization: token {self.token}')
@@ -225,23 +231,61 @@ class JupyterRemoteClient:
             ws = websocket.create_connection(
                 ws_url,
                 header=headers,
-                timeout=exec_timeout,
+                timeout=min(30, exec_timeout),
                 sslopt=sslopt,
             )
 
-            msg_id = uuid.uuid4().hex
-            session_id = uuid.uuid4().hex
-            req = {
-                'header': {
-                    'msg_id': msg_id,
-                    'username': 'gcp_runner',
-                    'session': session_id,
-                    'msg_type': 'execute_request',
-                    'version': '5.3',
-                },
-                'parent_header': {},
-                'metadata': {},
-                'content': {
+            def _make_msg(msg_type: str, content: dict[str, Any], channel: str = 'shell') -> dict[str, Any]:
+                return {
+                    'header': {
+                        'msg_id': uuid.uuid4().hex,
+                        'username': 'gcp_runner',
+                        'session': session_id,
+                        'date': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        'msg_type': msg_type,
+                        'version': '5.3',
+                    },
+                    'parent_header': {},
+                    'metadata': {},
+                    'content': content,
+                    'buffers': [],
+                    'channel': channel,
+                }
+
+            # Kernel readiness handshake: wait for kernel_info_reply before sending execute_request
+            kir_msg = _make_msg('kernel_info_request', {}, 'shell')
+            kir_ids = {kir_msg['header']['msg_id']}
+            ws.send(json.dumps(kir_msg))
+            handshake_deadline = time.monotonic() + min(30.0, float(exec_timeout))
+            last_kir_sent = time.monotonic()
+            while time.monotonic() < handshake_deadline:
+                poll_timeout = min(3.0, max(0.2, handshake_deadline - time.monotonic()))
+                ws.settimeout(poll_timeout)
+                try:
+                    raw_hs = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    if time.monotonic() < handshake_deadline and (time.monotonic() - last_kir_sent) >= 2.8:
+                        kir_msg = _make_msg('kernel_info_request', {}, 'shell')
+                        kir_ids.add(kir_msg['header']['msg_id'])
+                        ws.send(json.dumps(kir_msg))
+                        last_kir_sent = time.monotonic()
+                    continue
+                if not raw_hs:
+                    continue
+                if isinstance(raw_hs, bytes):
+                    raw_hs = raw_hs.decode('utf-8', errors='replace')
+                msg_hs = json.loads(raw_hs)
+                if (
+                    msg_hs.get('msg_type') == 'kernel_info_reply'
+                    and msg_hs.get('parent_header', {}).get('msg_id') in kir_ids
+                ):
+                    break
+            else:
+                print('[Warning] Kernel info handshake timed out after 30s; proceeding with execute_request', file=sys.stderr)
+
+            req = _make_msg(
+                'execute_request',
+                {
                     'code': code,
                     'silent': False,
                     'store_history': False,
@@ -249,20 +293,34 @@ class JupyterRemoteClient:
                     'allow_stdin': False,
                     'stop_on_error': True,
                 },
-                'channel': 'shell',
-            }
+                'shell',
+            )
+            msg_id = req['header']['msg_id']
             ws.send(json.dumps(req))
 
             stdout_parts: list[str] = []
             stderr_parts: list[str] = []
             error_info: dict[str, Any] | None = None
+            seen_types: list[str] = []
             got_reply = False
             got_idle = False
             deadline = time.monotonic() + exec_timeout
 
             while time.monotonic() < deadline:
-                ws.settimeout(max(1.0, deadline - time.monotonic()))
-                raw = ws.recv()
+                ws.settimeout(min(2.0, max(0.2, deadline - time.monotonic())))
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    if got_reply:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f'Remote kernel execution timed out after {exec_timeout}s '
+                            f'(seen_types={seen_types[-20:]}, got_reply={got_reply}, got_idle={got_idle}, '
+                            f'stdout={"".join(stdout_parts)[-300:]!r}, stderr={"".join(stderr_parts)[-300:]!r})'
+                        )
+                    continue
+
                 if not raw:
                     continue
                 if isinstance(raw, bytes):
@@ -273,6 +331,8 @@ class JupyterRemoteClient:
                     continue
 
                 mtype = msg.get('msg_type')
+                if mtype:
+                    seen_types.append(mtype)
                 content = msg.get('content', {})
                 if mtype == 'stream':
                     if content.get('name') == 'stderr':
@@ -293,13 +353,20 @@ class JupyterRemoteClient:
                             'evalue': content.get('evalue', ''),
                             'traceback': content.get('traceback', []),
                         }
+                    # Cap wait for trailing iopub frames (e.g. status: idle) to 2.0s
+                    deadline = min(deadline, time.monotonic() + 2.0)
                 elif mtype == 'status' and content.get('execution_state') == 'idle':
                     got_idle = True
 
                 if got_reply and got_idle:
                     break
-            else:
-                raise TimeoutError(f'Remote kernel execution timed out after {exec_timeout}s')
+
+            if not got_reply:
+                raise TimeoutError(
+                    f'Remote kernel execution timed out after {exec_timeout}s '
+                    f'(seen_types={seen_types[-20:]}, got_reply={got_reply}, got_idle={got_idle}, '
+                    f'stdout={"".join(stdout_parts)[-300:]!r}, stderr={"".join(stderr_parts)[-300:]!r})'
+                )
 
             return {
                 'stdout': ''.join(stdout_parts),
@@ -345,7 +412,7 @@ def cmd_check(client: JupyterRemoteClient, args: argparse.Namespace) -> int:
     print(f"[Check] Jupyter API OK: {json.dumps(srv.get('api', {}), ensure_ascii=False)}")
 
     code = f"""
-import json, os, shutil, socket, subprocess, sys
+import importlib.metadata, json, os, shutil, socket, subprocess, sys
 work_dir = {_remote_work_dir_expr(args.remote_work_dir)}
 gpu_out = ''
 try:
@@ -380,10 +447,15 @@ data_paths = [
 ]
 
 py_pkgs = {{}}
-for mod in ('torch', 'torchvision', 'timm', 'sklearn', 'matplotlib'):
+for mod, dist in (
+    ('torch', 'torch'),
+    ('torchvision', 'torchvision'),
+    ('timm', 'timm'),
+    ('sklearn', 'scikit-learn'),
+    ('matplotlib', 'matplotlib'),
+):
     try:
-        m = __import__(mod)
-        py_pkgs[mod] = getattr(m, '__version__', 'installed')
+        py_pkgs[mod] = importlib.metadata.version(dist)
     except Exception:
         py_pkgs[mod] = None
 
@@ -399,7 +471,7 @@ payload = {{
 }}
 print({REMOTE_EXEC_MARKER!r} + json.dumps(payload, ensure_ascii=False))
 """
-    info = client.execute_json(code, exec_timeout=60)
+    info = client.execute_json(code, exec_timeout=90)
     print(f"  Host       : {info['hostname']} (Python {info['python']})")
     print(f"  Work Dir   : {info['resolved_work_dir']} (CWD: {info['cwd']})")
     print(f"  GPU        : {info['gpu']}")
@@ -902,6 +974,13 @@ def cmd_watch(client: JupyterRemoteClient, args: argparse.Namespace) -> int:
             consecutive_conn_errors = 0
         except Exception as e:
             consecutive_conn_errors += 1
+            max_conn = getattr(args, 'max_conn_errors', 0)
+            if max_conn > 0 and consecutive_conn_errors >= max_conn:
+                print(
+                    f"[Watch Error] Reached {consecutive_conn_errors} consecutive connection errors: {e}",
+                    flush=True,
+                )
+                return 2
             wait_sec = min(args.interval * consecutive_conn_errors, 300)
             print(f"[Watch Warning] Connection/API error ({consecutive_conn_errors}): {e} -> retry in {wait_sec}s", flush=True)
             time.sleep(wait_sec)
@@ -1077,6 +1156,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument('--no-auto-resume', dest='auto_resume', action='store_false', help='Disable auto-resume on crash')
     p_watch.set_defaults(auto_resume=True)
     p_watch.add_argument('--max-retries', type=int, default=3, help='Max auto-resume attempts (default: 3)')
+    p_watch.add_argument('--max-conn-errors', type=int, default=0, help='Exit with code 2 after N consecutive connection errors (default: 0=unlimited)')
     p_watch.add_argument('--output-dir', default='./remote_outputs', help='Local directory for pulled results')
     p_watch.add_argument('--include-weights', action='store_true', help='Also download .pt weights on completion')
     p_watch.add_argument('--gcs-bucket', default='', help='Optional GCS URI (gs://bucket/prefix) uploaded from GCP VM on pull')
