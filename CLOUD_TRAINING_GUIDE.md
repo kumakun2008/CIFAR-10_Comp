@@ -43,7 +43,15 @@ export GCP_GCS_BUCKET_NAME="your-unique-cifar10-bucket"
 git clone https://github.com/kumakun2008/CIFAR-10_Comp.git
 cd CIFAR-10_Comp
 bash gcp/create_gce_vm.sh
+
+# ※ 組織ポリシー `constraints/compute.vmExternalIpAccess` で外部 IP が禁止されている場合:
+#    外部 IP なし VM + Cloud NAT + IAP SSH 構成で自動作成できます
+GCP_NO_EXTERNAL_IP=1 bash gcp/create_gce_vm.sh
 ```
+
+> **プライベート VM (`GCP_NO_EXTERNAL_IP=1`) を使った場合**:
+> - SSH 接続は `--tunnel-through-iap` を付けて実行します：`gcloud compute ssh cifar10-controller --zone=us-central1-a --tunnel-through-iap`
+> - 学習完了後は `bash gcp/cleanup_gce_vm.sh` で VM・Cloud NAT・Cloud Router をまとめて削除できます（GCS バケット内の成果物は残ります）。
 
 ---
 
