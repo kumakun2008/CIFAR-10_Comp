@@ -1,0 +1,19 @@
+# Secrets / Environment
+.env
+.env.*
+!.env.example
+
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+
+# Training outputs, checkpoints & datasets
+remote_outputs/
+checkpoints_v4_998/
+.data/
+*.pt
+*.pth
+*.tar.gz
+run.log
+train.log

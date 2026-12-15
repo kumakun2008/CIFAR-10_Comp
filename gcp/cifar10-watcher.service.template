@@ -1,0 +1,24 @@
+# Copy to /etc/systemd/system/cifar10-watcher.service after replacing <USER> and <REPO_DIR>:
+#   sudo cp gcp/cifar10-watcher.service.template /etc/systemd/system/cifar10-watcher.service
+#   sudo sed -i "s|<USER>|$(whoami)|g; s|<REPO_DIR>|$(pwd)|g" /etc/systemd/system/cifar10-watcher.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now cifar10-watcher
+#   journalctl -u cifar10-watcher -f
+
+[Unit]
+Description=CIFAR-10 Cloud Training Watcher (GCP VM -> gpu.aimpast.com)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=<REPO_DIR>
+ExecStart=<REPO_DIR>/.venv/bin/python <REPO_DIR>/scripts/jupyter_remote_runner.py --env-file <REPO_DIR>/.env watch --interval 60 --output-dir <REPO_DIR>/remote_outputs
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
