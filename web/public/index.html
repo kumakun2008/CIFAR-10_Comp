@@ -70,6 +70,7 @@
                     <span id="hero-state-label">待機中</span>
                   </span>
                   <span id="hero-heartbeat" class="meta-mono mono">最終同期: -</span>
+                  <span id="hero-node-badge" class="meta-mono mono">NODE: -</span>
                   <span id="hero-pid" class="meta-mono mono">PID: -</span>
                 </div>
                 <h1 id="hero-activity" class="hero-activity">ステータスを読み込み中…</h1>
@@ -160,6 +161,19 @@
                 <label><input type="checkbox" name="target-model" value="eva02" checked /> EVA-02-L</label>
                 <label><input type="checkbox" name="target-model" value="siglip2" checked /> SigLIP2-SO400M</label>
                 <label><input type="checkbox" name="target-model" value="convnext" checked /> ConvNeXt-L</label>
+              </div>
+              <div class="node-row">
+                <label class="node-select-wrap" for="select-gpu-node">
+                  <span class="node-select-label">GPUノード</span>
+                  <select id="select-gpu-node" aria-label="GPUノード選択">
+                    <option value="auto">auto (自動)</option>
+                    <option value="gpu01">gpu01</option>
+                    <option value="gpu02">gpu02</option>
+                    <option value="gpu03">gpu03</option>
+                    <option value="gpu05">gpu05</option>
+                  </select>
+                </label>
+                <button id="btn-switch-node" class="btn btn-secondary btn-compact" type="button">ノード切替</button>
               </div>
               <div class="action-grid">
                 <button type="button" id="btn-start-phase2" class="btn btn-primary">Phase 2 (50k) 実行</button>

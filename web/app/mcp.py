@@ -13,7 +13,7 @@ from typing import Any
 
 from .analyzer import run_gemini_analysis
 from .log_parser import is_safe_webhook_url, parse_live_telemetry
-from .store import ALLOWED_COMMAND_ACTIONS, ArtifactStore
+from .store import ALLOWED_COMMAND_ACTIONS, ArtifactStore, normalize_gpu_node
 
 SUPPORTED_PROTOCOL_VERSIONS = ('2025-03-26', '2024-11-05')
 
@@ -73,7 +73,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         'description': (
             'Queue a remote command for the GCP controller daemon to execute on gpu.aimpast.com. '
             'Supports start_phase1, start_phase2, retrain_models, optimize_ensemble, '
-            'run_analysis, pull_artifacts, and stop.'
+            'run_analysis, pull_artifacts, switch_node, and stop.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -94,6 +94,18 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 'force_retrain': {
                     'type': 'boolean',
                     'description': 'If true, ignore saved checkpoints for selected models.',
+                },
+                'gpu_node': {
+                    'type': 'string',
+                    'description': 'Target GPU node (auto, gpu01, gpu02, gpu03, gpu05).',
+                },
+                'min_weight': {
+                    'type': 'number',
+                    'description': 'Minimum per-model weight for optimize_ensemble (default 0.05).',
+                },
+                'max_weight': {
+                    'type': 'number',
+                    'description': 'Maximum per-model weight for optimize_ensemble (default 0.55).',
                 },
             },
             'required': ['action'],
@@ -164,6 +176,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 'stale_threshold_sec': {'type': 'integer', 'minimum': 60, 'maximum': 1800},
                 'recovery_cooldown_sec': {'type': 'integer', 'minimum': 60, 'maximum': 1800},
                 'recovery_webhook_url': {'type': 'string'},
+                'gpu_node': {'type': 'string'},
             },
             'additionalProperties': False,
         },
@@ -250,7 +263,33 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             params['models'] = list(args['models'])
         if 'force_retrain' in args and args['force_retrain'] is not None:
             params['force_retrain'] = bool(args['force_retrain'])
-        cmd = store.enqueue_command(action=action, params=params, source='mcp')
+        if 'gpu_node' in args and args['gpu_node'] is not None:
+            try:
+                params['gpu_node'] = normalize_gpu_node(args['gpu_node'])
+            except ValueError as exc:
+                return _err_result(str(exc))
+        if 'min_weight' in args and args['min_weight'] is not None:
+            try:
+                min_w = float(args['min_weight'])
+            except (TypeError, ValueError) as exc:
+                return _err_result(f'Invalid min_weight: {exc}')
+            if not (0.0 <= min_w <= 1.0):
+                return _err_result('min_weight must be between 0.0 and 1.0')
+            params['min_weight'] = min_w
+        if 'max_weight' in args and args['max_weight'] is not None:
+            try:
+                max_w = float(args['max_weight'])
+            except (TypeError, ValueError) as exc:
+                return _err_result(f'Invalid max_weight: {exc}')
+            if not (0.0 <= max_w <= 1.0):
+                return _err_result('max_weight must be between 0.0 and 1.0')
+            params['max_weight'] = max_w
+        if 'min_weight' in params and 'max_weight' in params and params['min_weight'] > params['max_weight']:
+            return _err_result('min_weight cannot exceed max_weight')
+        try:
+            cmd = store.enqueue_command(action=action, params=params, source='mcp')
+        except ValueError as exc:
+            return _err_result(str(exc))
         return _ok_result(cmd)
 
     if name == 'get_command_history':
@@ -307,6 +346,11 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             ok, reason = is_safe_webhook_url(wh)
             if not ok:
                 return _err_result(f'Invalid recovery_webhook_url: {reason}')
+        if 'gpu_node' in args and args['gpu_node'] is not None:
+            try:
+                patch['gpu_node'] = normalize_gpu_node(args['gpu_node'])
+            except ValueError as exc:
+                return _err_result(str(exc))
         updated = store.update_config(patch)
         return _ok_result(updated)
 

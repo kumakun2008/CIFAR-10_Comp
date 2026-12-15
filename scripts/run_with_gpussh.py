@@ -33,6 +33,22 @@ RUNNER_SCRIPT = REPO_ROOT / 'scripts' / 'jupyter_remote_runner.py'
 
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 URL_TOKEN_RE = re.compile(r'(https?://[^\s\'"<>]+?[?&]token=[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+)')
+ASSIGNED_NODE_RE = re.compile(r'(?:割り当て:\s*|@)(gpu\d{1,2})\b')
+_GPU_NODE_RE = re.compile(r'^(?:gpu)?0?([0-9]{1,2})$')
+
+
+def normalize_gpu_node(raw: str | None) -> str:
+    if raw is None:
+        return 'auto'
+    s = str(raw).strip().lower()
+    if not s or s == 'auto':
+        return 'auto'
+    m = _GPU_NODE_RE.fullmatch(s)
+    if m:
+        num = int(m.group(1))
+        if 1 <= num <= 99:
+            return f'gpu{num:02d}'
+    raise ValueError(f'Invalid --node {raw!r}; expected auto or gpu01..gpu99')
 
 
 def mask_url(url: str) -> str:
@@ -54,22 +70,47 @@ def ensure_gpussh_script(script_path: Path, download_url: str) -> Path:
     return script_path
 
 
-def update_env_jupyter_url(env_path: Path, jupyter_url: str) -> None:
+def update_env_jupyter_url(env_path: Path, jupyter_url: str, active_node: str | None = None) -> None:
     lines: list[str] = []
-    replaced = False
+    replaced_url = False
+    replaced_node = False
     if env_path.is_file():
         for raw in env_path.read_text(encoding='utf-8').splitlines():
-            if raw.lstrip().startswith('JUPYTER_RUNTIME_URL='):
+            stripped = raw.lstrip()
+            if stripped.startswith('JUPYTER_RUNTIME_URL='):
                 lines.append(f'JUPYTER_RUNTIME_URL="{jupyter_url}"')
-                replaced = True
+                replaced_url = True
+            elif active_node is not None and stripped.startswith('GPUSSH_ACTIVE_NODE='):
+                lines.append(f'GPUSSH_ACTIVE_NODE="{active_node}"')
+                replaced_node = True
             else:
                 lines.append(raw)
-    if not replaced:
+    if not replaced_url:
         lines.append(f'JUPYTER_RUNTIME_URL="{jupyter_url}"')
+    if active_node is not None and not replaced_node:
+        lines.append(f'GPUSSH_ACTIVE_NODE="{active_node}"')
     tmp = env_path.with_suffix(env_path.suffix + '.tmp')
     tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     os.chmod(tmp, 0o600)
     os.replace(tmp, env_path)
+
+
+def _get_env_active_node(env_path: Path) -> str:
+    if not env_path.is_file():
+        return ''
+    for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        if k.strip() == 'GPUSSH_ACTIVE_NODE':
+            val = v.strip().strip('"').strip("'")
+            try:
+                norm = normalize_gpu_node(val)
+                return '' if norm == 'auto' else norm
+            except ValueError:
+                return ''
+    return ''
 
 
 def _get_live_env_url(env_path: Path, insecure: bool = False) -> str | None:
@@ -120,10 +161,20 @@ def _get_live_env_url(env_path: Path, insecure: bool = False) -> str | None:
 class GpuSshColabTunnel:
     """Manages `python3 gpussh.py colab` process and captures the issued Jupyter URL."""
 
-    def __init__(self, gpussh_path: Path, colab_subcmd: str = 'colab', extra_args: list[str] | None = None):
+    def __init__(
+        self,
+        gpussh_path: Path,
+        colab_subcmd: str = 'colab',
+        extra_args: list[str] | None = None,
+        node: str = 'auto',
+        local_port: int = 0,
+    ):
         self.gpussh_path = gpussh_path
         self.colab_subcmd = colab_subcmd
         self.extra_args = extra_args or []
+        self.requested_node = normalize_gpu_node(node)
+        self.assigned_node: str = ''
+        self.local_port = int(local_port)
         self.proc: subprocess.Popen[str] | None = None
         self.detected_url: str | None = None
         self._found_event = threading.Event()
@@ -131,7 +182,12 @@ class GpuSshColabTunnel:
         self._recent_lines: list[str] = []
 
     def start_and_wait_url(self, timeout: int = 120) -> str:
-        cmd = [sys.executable, '-u', str(self.gpussh_path), self.colab_subcmd] + self.extra_args
+        cmd = [sys.executable, '-u', str(self.gpussh_path), self.colab_subcmd]
+        if self.requested_node != 'auto':
+            cmd.extend(['--node', self.requested_node])
+        if self.local_port > 0:
+            cmd.extend(['--local-port', str(self.local_port)])
+        cmd.extend(self.extra_args)
         print(f'[gpussh] Launching: {" ".join(cmd)}', flush=True)
         env = dict(os.environ)
         env['PYTHONUNBUFFERED'] = '1'
@@ -153,6 +209,9 @@ class GpuSshColabTunnel:
                 self._recent_lines.append(clean)
                 if len(self._recent_lines) > 50:
                     self._recent_lines.pop(0)
+                m_node = ASSIGNED_NODE_RE.search(clean)
+                if m_node and not self.assigned_node:
+                    self.assigned_node = m_node.group(1)
                 masked = mask_url(clean)
                 print(f'  [gpussh] {masked}', flush=True)
                 if not self._found_event.is_set():
@@ -170,7 +229,8 @@ class GpuSshColabTunnel:
                 assert self.detected_url is not None
                 # Give Jupyter / SSH port forward a brief moment to accept connections
                 time.sleep(2.0)
-                print(f'[gpussh] Captured Jupyter URL: {mask_url(self.detected_url)}', flush=True)
+                node_msg = f' (node={self.assigned_node})' if self.assigned_node else ''
+                print(f'[gpussh] Captured Jupyter URL{node_msg}: {mask_url(self.detected_url)}', flush=True)
                 return self.detected_url
             if self.proc.poll() is not None:
                 rc = self.proc.returncode
@@ -265,15 +325,20 @@ def main() -> int:
     )
     p.add_argument(
         'action',
-        choices=['login', 'check', 'start', 'run', 'status', 'pull', 'stop', 'ssh'],
+        choices=['login', 'nodes', 'check', 'start', 'run', 'status', 'pull', 'stop', 'ssh'],
         help=(
-            'login=初回認証, check=疎通＆GPU確認, start=学習起動のみ, '
+            'login=初回認証, nodes=ノード空き状況表示, check=疎通＆GPU確認, start=学習起動のみ, '
             'run=起動＋常駐監視＋自動回収(推奨), status/pull/stop=操作, ssh=対話SSH'
         ),
     )
     p.add_argument('--gpussh-path', default=str(DEFAULT_GPUSSH_PATH), help='Local path to gpussh.py')
     p.add_argument('--gpussh-url', default=DEFAULT_GPUSSH_URL, help='Download URL for gpussh.py')
     p.add_argument('--env-file', default=str(REPO_ROOT / '.env'), help='Path to .env file to auto-update')
+    p.add_argument(
+        '--node',
+        default=os.environ.get('GPUSSH_NODE', 'auto'),
+        help='Target gpu.aimpast.com node: auto, gpu01, gpu02, gpu03, gpu05',
+    )
     p.add_argument('--url-timeout', type=int, default=120, help='Seconds to wait for gpussh.py colab URL')
     p.add_argument('--new-tunnel', action='store_true', help='Force launching a new gpussh.py colab tunnel instead of reusing an active .env tunnel')
     p.add_argument('--insecure', action='store_true', help='Pass --insecure to jupyter_remote_runner.py')
@@ -292,11 +357,21 @@ def main() -> int:
     p.add_argument('--tunnel-retries', type=int, default=3, help='Auto-reconnect tunnel attempts during `run`')
     args = p.parse_args()
 
+    try:
+        args.node = normalize_gpu_node(args.node)
+    except ValueError as e:
+        p.error(str(e))
+
     gpussh_path = ensure_gpussh_script(Path(args.gpussh_path), args.gpussh_url)
     env_path = Path(args.env_file)
 
-    if args.action in ('login', 'ssh'):
+    if args.action in ('login', 'nodes'):
         return subprocess.call([sys.executable, str(gpussh_path), args.action], cwd=str(gpussh_path.parent))
+    if args.action == 'ssh':
+        ssh_cmd = [sys.executable, str(gpussh_path), 'ssh']
+        if args.node != 'auto':
+            ssh_cmd.extend(['--node', args.node])
+        return subprocess.call(ssh_cmd, cwd=str(gpussh_path.parent))
 
     extra_global: list[str] = []
     if args.insecure:
@@ -357,18 +432,21 @@ def main() -> int:
             return run_runner(env_path, url, watch_cmd, extra_global)
         return 1
 
-    if args.action in ('check', 'status', 'pull', 'stop') and not args.new_tunnel:
-        live_url = _get_live_env_url(env_path, insecure=args.insecure)
-        if live_url:
-            print(f'[gpussh] Reusing active tunnel from {env_path}: {mask_url(live_url)}', flush=True)
-            return _dispatch_action(live_url)
+    env_node = _get_env_active_node(env_path)
+    existing_live_url = _get_live_env_url(env_path, insecure=args.insecure)
+    can_reuse = (not args.new_tunnel) and (args.node == 'auto' or env_node == args.node)
+    if args.action in ('check', 'status', 'pull', 'stop') and can_reuse and existing_live_url:
+        print(f'[gpussh] Reusing active tunnel from {env_path} (node={env_node or "unknown"}): {mask_url(existing_live_url)}', flush=True)
+        return _dispatch_action(existing_live_url)
 
     def _run_with_tunnel_once() -> int:
-        tunnel = GpuSshColabTunnel(gpussh_path)
+        alt_port = 8889 if (existing_live_url and args.node != 'auto' and env_node != args.node) else 0
+        tunnel = GpuSshColabTunnel(gpussh_path, node=args.node, local_port=alt_port)
         try:
             url = tunnel.start_and_wait_url(timeout=args.url_timeout)
-            update_env_jupyter_url(env_path, url)
-            print(f'[gpussh] Updated JUPYTER_RUNTIME_URL in {env_path}', flush=True)
+            resolved_node = tunnel.assigned_node or ('' if args.node == 'auto' else args.node)
+            update_env_jupyter_url(env_path, url, active_node=resolved_node)
+            print(f'[gpussh] Updated JUPYTER_RUNTIME_URL in {env_path} (node={resolved_node or "auto"})', flush=True)
             return _dispatch_action(url)
         finally:
             tunnel.stop()

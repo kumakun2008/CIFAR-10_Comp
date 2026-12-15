@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from .analyzer import run_gemini_analysis
 from .log_parser import is_safe_webhook_url, parse_live_telemetry, send_recovery_webhook
 from .mcp import handle_mcp_request
-from .store import ALLOWED_COMMAND_ACTIONS, ArtifactStore, create_store_from_env
+from .store import ALLOWED_COMMAND_ACTIONS, KNOWN_GPU_NODES, ArtifactStore, create_store_from_env, normalize_gpu_node
 
 PUBLIC_DIR = Path(__file__).resolve().parent.parent / 'public'
 
@@ -101,6 +101,7 @@ class ConfigUpdateRequest(BaseModel):
     stale_threshold_sec: int | None = Field(default=None, ge=60, le=1800)
     recovery_cooldown_sec: int | None = Field(default=None, ge=60, le=1800)
     recovery_webhook_url: str | None = None
+    gpu_node: str | None = None
 
 
 class WatchdogCheckRequest(BaseModel):
@@ -160,6 +161,8 @@ def api_status(store: ArtifactStore = Depends(get_store)) -> dict[str, Any]:
         stale_threshold_sec=int(cfg.get('stale_threshold_sec', 240)),
         recovery_cooldown_sec=int(cfg.get('recovery_cooldown_sec', 180)),
     )
+    if not telemetry.get('configured_gpu_node'):
+        telemetry['configured_gpu_node'] = cfg.get('gpu_node') or 'auto'
     return {
         'live_status': bundle['live_status'],
         'train_status': bundle['train_status'],
@@ -167,6 +170,7 @@ def api_status(store: ArtifactStore = Depends(get_store)) -> dict[str, Any]:
         'log_tail': bundle['log_tail'],
         'telemetry': telemetry,
         'latest_alert': latest_alert,
+        'known_gpu_nodes': list(KNOWN_GPU_NODES),
     }
 
 
@@ -260,6 +264,11 @@ def api_update_config(
     store: ArtifactStore = Depends(get_store),
 ) -> dict[str, Any]:
     patch = body.model_dump(exclude_none=True)
+    if 'gpu_node' in patch:
+        try:
+            patch['gpu_node'] = normalize_gpu_node(patch['gpu_node'])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     wh = str(patch.get('recovery_webhook_url', '') or '').strip()
     if wh:
         ok, reason = is_safe_webhook_url(wh)

@@ -106,6 +106,14 @@
     }) + ' JST';
   }
 
+  function formatWeightsShort(weights) {
+    if (!weights || typeof weights !== 'object') return '';
+    const entries = Object.entries(weights)
+      .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+      .map(([k, v]) => `${k.replace(/_/g, '-')}:${v.toFixed(2)}`);
+    return entries.join(' ');
+  }
+
   function statusTag(txt) {
     const s = String(txt || '未着手');
     let cls = '';
@@ -119,6 +127,7 @@
     const live = statusData.live_status || {};
     const ts = statusData.train_status || live.train_status || {};
     const tel = statusData.telemetry || {};
+    const cfg = statusData.config || {};
     const parsed = tel.parsed_log || {};
     const gpu = tel.gpu || {};
 
@@ -140,6 +149,21 @@
     const hbStr = formatUtcToJstShort(tel.last_heartbeat_utc || live.timestamp || ts.updated_at);
     const ageLabel = tel.stale_age_label && tel.stale_age_label !== '-' ? ` (${tel.stale_age_label})` : '';
     $('hero-heartbeat').textContent = `最終同期: ${hbStr}${ageLabel}`;
+    const activeNode = tel.gpu_node || live.gpu_node || '';
+    const cfgNode = tel.configured_gpu_node || cfg.gpu_node || live.configured_gpu_node || 'auto';
+    let nodeText = 'NODE: -';
+    if (activeNode) {
+      if (cfgNode && cfgNode !== 'auto' && cfgNode !== activeNode) {
+        nodeText = `NODE: ${activeNode} (設定: ${cfgNode})`;
+      } else if (cfgNode && cfgNode !== 'auto') {
+        nodeText = `NODE: ${activeNode} (固定)`;
+      } else {
+        nodeText = `NODE: ${activeNode} (auto)`;
+      }
+    } else if (cfgNode) {
+      nodeText = `NODE: ${cfgNode}`;
+    }
+    $('hero-node-badge').textContent = nodeText;
     $('hero-pid').textContent = `PID: ${ts.pid ?? live.pid ?? '-'}`;
 
     // GPU Gauges
@@ -293,6 +317,9 @@
     if (activeEl !== $('input-webhook-url')) {
       $('input-webhook-url').value = cfg.recovery_webhook_url || '';
     }
+    if ($('select-gpu-node') && activeEl !== $('select-gpu-node')) {
+      $('select-gpu-node').value = cfg.gpu_node || 'auto';
+    }
 
     const note = $('watchdog-alert-note');
     if (tel.needs_recovery) {
@@ -397,8 +424,10 @@
 
     if (opt.best_val_result && typeof opt.best_val_result.acc === 'number') {
       const ov = opt.best_val_result;
+      const oofVal = typeof ov.oof_acc === 'number' ? ` · OOF ${(ov.oof_acc * 100).toFixed(2)}%` : '';
+      const wText = formatWeightsShort(opt.weights || ov.weights);
       $('kpi-opt-val').textContent = `${(ov.acc * 100).toFixed(2)}%`;
-      $('kpi-opt-sub').textContent = `${ov.method || 'Val-Opt'} · NLL ${Number(ov.nll || 0).toFixed(4)}`;
+      $('kpi-opt-sub').textContent = `${ov.method || 'Val-Opt'}${oofVal} · NLL ${Number(ov.nll || 0).toFixed(4)}${wText ? ` · ${wText}` : ''}`;
     } else {
       $('kpi-opt-val').textContent = '--';
       $('kpi-opt-sub').textContent = '「Val重み最適化」で探索可能';
@@ -507,14 +536,31 @@
     }
 
     if (opt.by_tta) {
-      for (const ttaEntry of Object.values(opt.by_tta)) {
+      const bestValMethod = opt.best_val_method || (opt.best_val_result && opt.best_val_result.method) || '';
+      const bestValTta = opt.best_tta || opt.best_val_tta || '';
+      for (const [ttaKey, ttaEntry] of Object.entries(opt.by_tta)) {
         const methods = ttaEntry.methods || {};
         for (const [mk, mv] of Object.entries(methods)) {
           if (!mk.includes('(Val-Opt)')) continue;
+          const ttaMatch = !bestValTta || ttaKey === bestValTta || ttaEntry.tta_label === bestValTta || ttaEntry.label === bestValTta || mk.includes(bestValTta);
+          const isAdopted = Boolean(bestValMethod && (mk === bestValMethod || bestValMethod.endsWith(mk)) && ttaMatch);
+          const weightsObj = mv.weights || ttaEntry.weights || (isAdopted ? opt.weights : null);
+          const weightsText = formatWeightsShort(weightsObj);
+          const valAccStr = mv.val ? `${(mv.val.acc * 100).toFixed(2)}%` : '-';
+          const oofValAcc = (mv.oof_val && typeof mv.oof_val.acc === 'number')
+            ? mv.oof_val.acc
+            : (mv.val && typeof mv.val.oof_acc === 'number' ? mv.val.oof_acc : null);
+          const oofAccStr = oofValAcc !== null
+            ? `<div class="opt-weights">OOF ${(oofValAcc * 100).toFixed(2)}%</div>`
+            : '';
+          const adoptedTag = isAdopted ? '<span class="opt-badge">採用</span>' : '';
           rows.push(`
             <tr>
-              <td><span class="tag ok">Val-Opt</span> ${escapeHtml(mk)}</td>
-              <td class="num">${mv.val ? `${(mv.val.acc * 100).toFixed(2)}%` : '-'}</td>
+              <td>
+                <span class="tag ok">Val-Opt</span> ${escapeHtml(mk)}${adoptedTag}
+                ${weightsText ? `<div class="opt-weights">${escapeHtml(weightsText)}</div>` : ''}
+              </td>
+              <td class="num">${valAccStr}${oofAccStr}</td>
               <td class="num"><strong>${mv.test ? `${(mv.test.acc * 100).toFixed(2)}%` : '-'}</strong></td>
               <td class="num">${mv.test ? `${mv.test.errors} / ${mv.test.total}` : '-'}</td>
               <td class="num">${mv.test ? Number(mv.test.nll).toFixed(4) : '-'}</td>
@@ -687,6 +733,10 @@
     return Array.from(document.querySelectorAll('input[name="target-model"]:checked')).map((el) => el.value);
   }
 
+  function selectedGpuNode() {
+    return ($('select-gpu-node') && $('select-gpu-node').value) || 'auto';
+  }
+
   async function sendCommand(action, params = {}, source = 'web') {
     const cmd = await apiFetch('/api/commands', {
       method: 'POST',
@@ -749,17 +799,21 @@
             properties: {
               action: {
                 type: 'string',
-                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'stop'],
+                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'switch_node', 'stop'],
               },
               models: { type: 'array', items: { type: 'string' } },
               force_retrain: { type: 'boolean' },
+              gpu_node: { type: 'string' },
             },
             required: ['action'],
           },
-          execute: async (input) => sendCommand(input.action, {
-            models: input.models,
-            force_retrain: input.force_retrain,
-          }, 'webmcp'),
+          execute: async (input) => {
+            const payload = {};
+            if (input.models !== undefined) payload.models = input.models;
+            if (input.force_retrain !== undefined) payload.force_retrain = input.force_retrain;
+            if (input.gpu_node !== undefined) payload.gpu_node = input.gpu_node;
+            return sendCommand(input.action, payload, 'webmcp');
+          },
         },
       ];
       tools.forEach((t) => navigator.modelContext.registerTool(t));
@@ -834,19 +888,56 @@
 
     // Operations Panel Actions
     $('btn-start-phase2').addEventListener('click', () =>
-      sendCommand('start_phase2', { models: selectedModels() }).catch((e) => showToast(e.message, 'err')));
+      sendCommand('start_phase2', { models: selectedModels(), gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
 
     $('btn-start-phase1').addEventListener('click', () =>
-      sendCommand('start_phase1', { models: selectedModels(), force_retrain: $('chk-force-retrain').checked }).catch((e) => showToast(e.message, 'err')));
+      sendCommand('start_phase1', { models: selectedModels(), force_retrain: $('chk-force-retrain').checked, gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
 
     $('btn-retrain-models').addEventListener('click', () =>
-      sendCommand('retrain_models', { models: selectedModels(), force_retrain: $('chk-force-retrain').checked }).catch((e) => showToast(e.message, 'err')));
+      sendCommand('retrain_models', { models: selectedModels(), force_retrain: $('chk-force-retrain').checked, gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
 
     $('btn-optimize-ensemble').addEventListener('click', () =>
-      sendCommand('optimize_ensemble', {}).catch((e) => showToast(e.message, 'err')));
+      sendCommand('optimize_ensemble', { gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
 
     $('btn-pull-artifacts').addEventListener('click', () =>
-      sendCommand('pull_artifacts', {}).catch((e) => showToast(e.message, 'err')));
+      sendCommand('pull_artifacts', { gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
+
+    if ($('select-gpu-node')) {
+      $('select-gpu-node').addEventListener('change', async () => {
+        const node = selectedGpuNode();
+        try {
+          const updated = await apiFetch('/api/config', {
+            method: 'PUT',
+            body: JSON.stringify({ gpu_node: node }),
+          });
+          showToast(`GPUノード設定を保存 (${updated.gpu_node || node})`, 'ok');
+          await refreshAll();
+        } catch (err) {
+          showToast(`ノード設定エラー: ${err.message}`, 'err');
+        }
+      });
+    }
+
+    if ($('btn-switch-node')) {
+      $('btn-switch-node').addEventListener('click', () => {
+        const node = selectedGpuNode();
+        const st = state.lastStatus;
+        const isRunning = Boolean(
+          (st && st.telemetry && st.telemetry.health_state === 'RUNNING')
+          || (st && st.live_status && st.live_status.running)
+          || ($('hero-state-badge') && $('hero-state-badge').classList.contains('running'))
+        );
+        if (
+          isRunning
+          && !window.confirm(
+            `GPUノードを「${node}」へ切り替えますか？\n現在の接続トンネルは切断されます（ノード別のチェックポイントは保持されます）。`,
+          )
+        ) {
+          return;
+        }
+        sendCommand('switch_node', { gpu_node: node }).catch((e) => showToast(e.message, 'err'));
+      });
+    }
 
     $('btn-stop-training').addEventListener('click', () => {
       if (window.confirm('実行中の学習プロセスを安全に停止しますか？（チェックポイントは保持されます）')) {

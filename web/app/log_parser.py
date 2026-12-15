@@ -524,12 +524,16 @@ def parse_live_telemetry(
         models = last_params.get('models')
         if not isinstance(models, list) or not models:
             models = ['dinov2', 'eva02', 'siglip2', 'convnext']
+        rec_params: dict[str, Any] = {
+            'models': models,
+            'force_retrain': False,
+        }
+        rec_node = str(last_params.get('gpu_node') or '').strip()
+        if rec_node and rec_node != 'auto':
+            rec_params['gpu_node'] = rec_node
         recommended_command = {
             'action': rec_action,
-            'params': {
-                'models': models,
-                'force_retrain': False,
-            },
+            'params': rec_params,
         }
 
     cooldown_ok = (last_cmd_age_sec is None) or (last_cmd_age_sec >= int(recovery_cooldown_sec))
@@ -564,6 +568,8 @@ def parse_live_telemetry(
         'stale_age_label': _format_age(stale_sec),
         'stale_threshold_sec': int(stale_threshold_sec),
         'gpu': gpu_info,
+        'gpu_node': live.get('gpu_node') or None,
+        'configured_gpu_node': live.get('configured_gpu_node') or None,
         'phase': ts_phase or None,
         'phase_label': phase_jp,
         'current_model': active_model,

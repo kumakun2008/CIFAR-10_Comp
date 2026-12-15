@@ -42,7 +42,7 @@ import jupyter_remote_runner as jrr  # noqa: E402
 import run_with_gpussh as rwg  # noqa: E402
 from app.analyzer import run_gemini_analysis  # noqa: E402
 from app.log_parser import parse_live_telemetry, send_recovery_webhook  # noqa: E402
-from app.store import ArtifactStore  # noqa: E402
+from app.store import ArtifactStore, normalize_gpu_node  # noqa: E402
 
 TRAIN_SCRIPT = REPO_ROOT / 'scripts' / 'train_cifar10_998.py'
 OPT_SCRIPT = REPO_ROOT / 'scripts' / 'optimize_ensemble.py'
@@ -102,9 +102,25 @@ def _sync_local_dir_to_store(local_dir: Path, store: ArtifactStore) -> list[str]
     return synced
 
 
-def _run_remote_optimize_ensemble(client: jrr.JupyterRemoteClient, remote_work_dir: str) -> dict[str, Any]:
+def _run_remote_optimize_ensemble(
+    client: jrr.JupyterRemoteClient,
+    remote_work_dir: str,
+    opt_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not OPT_SCRIPT.is_file():
         raise FileNotFoundError(f'Missing optimize_ensemble.py at {OPT_SCRIPT}')
+    cli_flags: list[str] = []
+    if isinstance(opt_params, dict):
+        for key, flag, cast_fn in (
+            ('min_weight', '--min-weight', float),
+            ('max_weight', '--max-weight', float),
+            ('min_temp', '--min-temp', float),
+            ('max_temp', '--max-temp', float),
+            ('cv_folds', '--cv-folds', int),
+        ):
+            if key in opt_params and opt_params[key] is not None:
+                cli_flags.extend([flag, str(cast_fn(opt_params[key]))])
+
     raw_bytes = OPT_SCRIPT.read_bytes()
     encoded = base64.b64encode(zlib.compress(raw_bytes, level=9)).decode('ascii')
     work_expr = jrr._remote_work_dir_expr(remote_work_dir)
@@ -121,7 +137,7 @@ with open(opt_path + '.tmp', 'wb') as f:
 os.replace(opt_path + '.tmp', opt_path)
 
 proc = subprocess.run(
-    [sys.executable, '-u', opt_path, '--ckpt-dir', ckpt_dir],
+    [sys.executable, '-u', opt_path, '--ckpt-dir', ckpt_dir] + {cli_flags!r},
     cwd=work_dir,
     capture_output=True,
     text=True,
@@ -194,6 +210,7 @@ class GcpAgentDaemon:
         self.gpussh_path = Path(args.gpussh_path)
         self.store = ArtifactStore(gcs_bucket=args.gcs_bucket, local_dir=args.local_store)
         self.tunnel: rwg.GpuSshColabTunnel | None = None
+        self.active_node: str = ''
         self._tunnel_probe_failures = 0
         self.last_status_sync = 0.0
 
@@ -201,31 +218,66 @@ class GcpAgentDaemon:
         if self.tunnel is not None:
             self.tunnel.stop()
             self.tunnel = None
+        self.active_node = ''
         self._tunnel_probe_failures = 0
 
-    def get_client(self, allow_launch_tunnel: bool = False) -> jrr.JupyterRemoteClient | None:
-        # 1. Reuse active tunnel from .env (e.g. existing tmux run)
-        live_url = rwg._get_live_env_url(self.env_path, insecure=self.args.insecure)
-        if not live_url:
-            env_url = os.environ.get('JUPYTER_RUNTIME_URL', '').strip()
-            if _probe_jupyter_url(env_url, insecure=self.args.insecure):
-                live_url = env_url
+    def resolve_target_node(self, requested_node: str | None = None) -> str:
+        if requested_node is not None and str(requested_node).strip():
+            return normalize_gpu_node(requested_node)
+        try:
+            cfg = self.store.get_config()
+            cfg_node = cfg.get('gpu_node')
+            if cfg_node:
+                return normalize_gpu_node(cfg_node)
+        except Exception:
+            pass
+        return normalize_gpu_node(getattr(self.args, 'node', 'auto'))
 
-        if live_url:
-            self._tunnel_probe_failures = 0
-            return jrr.JupyterRemoteClient(
-                raw_url=live_url,
-                token=os.environ.get('JUPYTER_TOKEN', ''),
-                timeout=30,
-                verify_ssl=(not self.args.insecure),
-                cookie=os.environ.get('JUPYTER_COOKIE', ''),
+    def get_client(
+        self,
+        allow_launch_tunnel: bool = False,
+        requested_node: str = '',
+        force_relaunch: bool = False,
+    ) -> jrr.JupyterRemoteClient | None:
+        target_node = self.resolve_target_node(requested_node)
+        needs_node_switch = (target_node != 'auto') and (self.active_node != target_node)
+
+        if self.tunnel is not None and (force_relaunch or (allow_launch_tunnel and needs_node_switch)):
+            print(
+                f'[Daemon] Switching managed gpussh tunnel: {self.active_node or "unknown"} -> {target_node}',
+                flush=True,
             )
+            self.close()
+
+        # 1. Reuse active tunnel from .env (e.g. existing tmux run)
+        if not force_relaunch:
+            live_url = rwg._get_live_env_url(self.env_path, insecure=self.args.insecure)
+            env_node = rwg._get_env_active_node(self.env_path)
+            if not live_url:
+                env_url = os.environ.get('JUPYTER_RUNTIME_URL', '').strip()
+                if _probe_jupyter_url(env_url, insecure=self.args.insecure):
+                    live_url = env_url
+
+            if live_url:
+                if not (allow_launch_tunnel and target_node != 'auto' and env_node != target_node):
+                    self._tunnel_probe_failures = 0
+                    if env_node:
+                        self.active_node = env_node
+                    return jrr.JupyterRemoteClient(
+                        raw_url=live_url,
+                        token=os.environ.get('JUPYTER_TOKEN', ''),
+                        timeout=30,
+                        verify_ssl=(not self.args.insecure),
+                        cookie=os.environ.get('JUPYTER_COOKIE', ''),
+                    )
 
         # 2. Check our own managed tunnel if active
         if self.tunnel is not None:
             if self.tunnel.is_alive() and self.tunnel.detected_url:
                 if _probe_jupyter_url(self.tunnel.detected_url, insecure=self.args.insecure, timeout=10.0):
                     self._tunnel_probe_failures = 0
+                    if self.tunnel.assigned_node:
+                        self.active_node = self.tunnel.assigned_node
                     return jrr.JupyterRemoteClient(
                         raw_url=self.tunnel.detected_url,
                         verify_ssl=(not self.args.insecure),
@@ -242,16 +294,22 @@ class GcpAgentDaemon:
                     '[Daemon Warning] Managed tunnel unresponsive for 3 consecutive probes; resetting tunnel.',
                     flush=True,
                 )
-            self.tunnel.stop()
-            self.tunnel = None
-            self._tunnel_probe_failures = 0
+            self.close()
 
         # 3. Launch managed gpussh tunnel only when explicitly allowed and script exists
         if allow_launch_tunnel and self.args.manage_tunnel and self.gpussh_path.is_file():
             try:
-                self.tunnel = rwg.GpuSshColabTunnel(self.gpussh_path)
+                still_held_url = rwg._get_live_env_url(self.env_path, insecure=self.args.insecure)
+                alt_port = 8889 if still_held_url else 0
+                self.tunnel = rwg.GpuSshColabTunnel(
+                    self.gpussh_path,
+                    node=target_node,
+                    local_port=alt_port,
+                )
                 url = self.tunnel.start_and_wait_url(timeout=self.args.url_timeout)
-                rwg.update_env_jupyter_url(self.env_path, url)
+                resolved_node = self.tunnel.assigned_node or ('' if target_node == 'auto' else target_node)
+                self.active_node = resolved_node
+                rwg.update_env_jupyter_url(self.env_path, url, active_node=resolved_node)
                 self._tunnel_probe_failures = 0
                 return jrr.JupyterRemoteClient(raw_url=url, verify_ssl=(not self.args.insecure))
             except Exception as e:
@@ -283,6 +341,8 @@ class GcpAgentDaemon:
             return None
         try:
             st = jrr.fetch_remote_status(client, self.args.remote_work_dir, log_lines=30)
+            st['gpu_node'] = self.active_node or rwg._get_env_active_node(self.env_path) or None
+            st['configured_gpu_node'] = self.resolve_target_node()
             self.store.write_json('live_status.json', st)
             ts = st.get('train_status')
             if isinstance(ts, dict):
@@ -317,7 +377,35 @@ class GcpAgentDaemon:
                 self.store.update_command(cmd)
                 return
 
-            client = self.get_client(allow_launch_tunnel=(action in ('start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble')))
+            if action == 'switch_node':
+                target_node = normalize_gpu_node(params.get('gpu_node') or 'auto')
+                self.store.update_config({'gpu_node': target_node})
+                client = self.get_client(allow_launch_tunnel=True, requested_node=target_node, force_relaunch=True)
+                if client is None:
+                    raise RuntimeError(f'Failed to connect to GPU node={target_node}')
+                self.sync_remote_status()
+                cmd['status'] = 'completed'
+                cmd['result'] = f'connected node={self.active_node or target_node}'
+                self.store.update_command(cmd)
+                return
+
+            if action == 'stop':
+                client = self.get_client(allow_launch_tunnel=False)
+                if client is None:
+                    raise RuntimeError('Active Jupyter tunnel unavailable on gpu.aimpast.com')
+                ns = argparse.Namespace(remote_work_dir=self.args.remote_work_dir)
+                jrr.cmd_stop(client, ns)
+                cmd['status'] = 'completed'
+                cmd['result'] = 'stop signal sent'
+                self.store.update_command(cmd)
+                return
+
+            req_node = normalize_gpu_node(params.get('gpu_node')) if params.get('gpu_node') else ''
+            if req_node:
+                self.store.update_config({'gpu_node': req_node})
+
+            allow_launch = action in ('start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts')
+            client = self.get_client(allow_launch_tunnel=allow_launch, requested_node=req_node)
             if client is None:
                 raise RuntimeError('Active Jupyter tunnel unavailable on gpu.aimpast.com')
 
@@ -329,16 +417,8 @@ class GcpAgentDaemon:
                 self.store.update_command(cmd)
                 return
 
-            if action == 'stop':
-                ns = argparse.Namespace(remote_work_dir=self.args.remote_work_dir)
-                jrr.cmd_stop(client, ns)
-                cmd['status'] = 'completed'
-                cmd['result'] = 'stop signal sent'
-                self.store.update_command(cmd)
-                return
-
             if action == 'optimize_ensemble':
-                res = _run_remote_optimize_ensemble(client, self.args.remote_work_dir)
+                res = _run_remote_optimize_ensemble(client, self.args.remote_work_dir, opt_params=params)
                 summary = res.get('summary')
                 if isinstance(summary, dict):
                     self.store.write_json('ensemble_opt_summary.json', summary)
@@ -530,13 +610,17 @@ class GcpAgentDaemon:
             and telemetry.get('recommended_command')
         ):
             rec_cmd = telemetry['recommended_command']
+            rec_params = dict(rec_cmd.get('params') or {})
+            cfg_node = normalize_gpu_node(cfg.get('gpu_node') or 'auto')
+            if cfg_node != 'auto' and not rec_params.get('gpu_node'):
+                rec_params['gpu_node'] = cfg_node
             print(
                 f"[Watchdog] Auto-recovering via {rec_cmd['action']} ({rec_count + 1}/{max_rec})...",
                 flush=True,
             )
             queued = self.store.enqueue_command(
                 action=rec_cmd['action'],
-                params=rec_cmd['params'],
+                params=rec_params,
                 source='watchdog',
             )
             self.store.update_config({'auto_recoveries_executed': rec_count + 1})
@@ -562,7 +646,7 @@ class GcpAgentDaemon:
     def run(self) -> int:
         print(
             f'[Daemon] Starting CIFAR-10 GCP Agent Daemon | store={self.store.mode} '
-            f'({self.store.bucket_name or self.store.base_prefix}) | manage_tunnel={self.args.manage_tunnel}',
+            f'({self.store.bucket_name or self.store.base_prefix}) | manage_tunnel={self.args.manage_tunnel} | node={self.args.node}',
             flush=True,
         )
         try:
@@ -600,6 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--output-dir', default=str(REPO_ROOT / 'remote_outputs'), help='Local directory for pulled artifacts')
     p.add_argument('--remote-work-dir', default='', help='Optional remote work dir override')
     p.add_argument('--gpussh-path', default=str(rwg.DEFAULT_GPUSSH_PATH), help='Path to gpussh.py')
+    p.add_argument('--node', default='auto', help='Preferred GPU node (auto, gpu01, gpu02, gpu03, gpu05)')
     p.add_argument('--poll-interval', type=int, default=0, help='Command poll interval seconds (0=use config, default 15)')
     p.add_argument('--status-interval', type=int, default=0, help='Status sync interval seconds (0=use config, default 60)')
     p.add_argument('--url-timeout', type=int, default=120, help='Tunnel startup timeout seconds')
@@ -613,6 +698,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    try:
+        args.node = normalize_gpu_node(args.node)
+    except ValueError as exc:
+        raise SystemExit(f'[Error] {exc}') from exc
     jrr.load_dotenv_file(args.env_file)
     if not args.gcs_bucket and not args.local_store:
         args.gcs_bucket = os.environ.get('GCS_BUCKET', '').strip()

@@ -8,9 +8,28 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
+
+KNOWN_GPU_NODES = ('auto', 'gpu01', 'gpu02', 'gpu03', 'gpu05')
+_GPU_NODE_RE = re.compile(r'^(?:gpu)?0?([0-9]{1,2})$')
+
+
+def normalize_gpu_node(raw: Any) -> str:
+    if raw is None:
+        return 'auto'
+    s = str(raw).strip().lower()
+    if not s or s == 'auto':
+        return 'auto'
+    m = _GPU_NODE_RE.fullmatch(s)
+    if m:
+        num = int(m.group(1))
+        if 1 <= num <= 99:
+            return f'gpu{num:02d}'
+    raise ValueError(f'Invalid gpu_node {raw!r}; expected auto or gpu01..gpu99')
+
 
 DEFAULT_CONFIG: dict[str, Any] = {
     'auto_loop_enabled': False,
@@ -24,6 +43,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'stale_threshold_sec': 240,
     'recovery_cooldown_sec': 180,
     'recovery_webhook_url': '',
+    'gpu_node': 'auto',
 }
 
 ALLOWED_COMMAND_ACTIONS = frozenset({
@@ -33,6 +53,7 @@ ALLOWED_COMMAND_ACTIONS = frozenset({
     'optimize_ensemble',
     'run_analysis',
     'pull_artifacts',
+    'switch_node',
     'stop',
 })
 
@@ -230,6 +251,8 @@ class ArtifactStore:
             cfg['recovery_cooldown_sec'] = max(60, min(1800, int(patch['recovery_cooldown_sec'])))
         if 'recovery_webhook_url' in patch:
             cfg['recovery_webhook_url'] = str(patch['recovery_webhook_url'] or '').strip()
+        if 'gpu_node' in patch:
+            cfg['gpu_node'] = normalize_gpu_node(patch['gpu_node'])
         cfg['updated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.write_json('control/config.json', cfg)
         return cfg
@@ -242,6 +265,9 @@ class ArtifactStore:
     ) -> dict[str, Any]:
         if action not in ALLOWED_COMMAND_ACTIONS:
             raise ValueError(f'Unsupported action {action!r}; expected one of {sorted(ALLOWED_COMMAND_ACTIONS)}')
+        clean_params = dict(params or {})
+        if 'gpu_node' in clean_params:
+            clean_params['gpu_node'] = normalize_gpu_node(clean_params['gpu_node'])
         now = datetime.datetime.now(datetime.timezone.utc)
         stamp = now.strftime('%Y%m%dT%H%M%SZ')
         short_id = uuid.uuid4().hex[:8]
@@ -251,7 +277,7 @@ class ArtifactStore:
             'id': cmd_id,
             'rel_path': rel_path,
             'action': action,
-            'params': params or {},
+            'params': clean_params,
             'source': source,
             'status': 'pending',
             'created_at': now.isoformat(),
