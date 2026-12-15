@@ -47,7 +47,7 @@ TRAIN_SCRIPT = REPO_ROOT / 'scripts' / 'train_cifar10_998.py'
 OPT_SCRIPT = REPO_ROOT / 'scripts' / 'optimize_ensemble.py'
 
 
-def _probe_jupyter_url(raw_url: str, insecure: bool = False) -> bool:
+def _probe_jupyter_url(raw_url: str, insecure: bool = False, timeout: float = 10.0) -> bool:
     if not raw_url:
         return False
     try:
@@ -61,7 +61,7 @@ def _probe_jupyter_url(raw_url: str, insecure: bool = False) -> bool:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(api_url, headers=headers, method='GET')
-        with urllib.request.urlopen(req, timeout=3, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -193,12 +193,14 @@ class GcpAgentDaemon:
         self.gpussh_path = Path(args.gpussh_path)
         self.store = ArtifactStore(gcs_bucket=args.gcs_bucket, local_dir=args.local_store)
         self.tunnel: rwg.GpuSshColabTunnel | None = None
+        self._tunnel_probe_failures = 0
         self.last_status_sync = 0.0
 
     def close(self) -> None:
         if self.tunnel is not None:
             self.tunnel.stop()
             self.tunnel = None
+        self._tunnel_probe_failures = 0
 
     def get_client(self, allow_launch_tunnel: bool = False) -> jrr.JupyterRemoteClient | None:
         # 1. Reuse active tunnel from .env (e.g. existing tmux run)
@@ -209,6 +211,7 @@ class GcpAgentDaemon:
                 live_url = env_url
 
         if live_url:
+            self._tunnel_probe_failures = 0
             return jrr.JupyterRemoteClient(
                 raw_url=live_url,
                 token=os.environ.get('JUPYTER_TOKEN', ''),
@@ -218,14 +221,29 @@ class GcpAgentDaemon:
             )
 
         # 2. Check our own managed tunnel if active
-        if self.tunnel is not None and self.tunnel.is_alive() and self.tunnel.detected_url:
-            if _probe_jupyter_url(self.tunnel.detected_url, insecure=self.args.insecure):
-                return jrr.JupyterRemoteClient(
-                    raw_url=self.tunnel.detected_url,
-                    verify_ssl=(not self.args.insecure),
+        if self.tunnel is not None:
+            if self.tunnel.is_alive() and self.tunnel.detected_url:
+                if _probe_jupyter_url(self.tunnel.detected_url, insecure=self.args.insecure, timeout=10.0):
+                    self._tunnel_probe_failures = 0
+                    return jrr.JupyterRemoteClient(
+                        raw_url=self.tunnel.detected_url,
+                        verify_ssl=(not self.args.insecure),
+                    )
+                self._tunnel_probe_failures += 1
+                if self._tunnel_probe_failures < 3:
+                    print(
+                        f'[Daemon Warning] Managed tunnel probe timed out ({self._tunnel_probe_failures}/3); '
+                        'keeping gpussh tunnel alive in case GPU container is busy with checkpoint I/O.',
+                        flush=True,
+                    )
+                    return None
+                print(
+                    '[Daemon Warning] Managed tunnel unresponsive for 3 consecutive probes; resetting tunnel.',
+                    flush=True,
                 )
             self.tunnel.stop()
             self.tunnel = None
+            self._tunnel_probe_failures = 0
 
         # 3. Launch managed gpussh tunnel only when explicitly allowed and script exists
         if allow_launch_tunnel and self.args.manage_tunnel and self.gpussh_path.is_file():
@@ -233,6 +251,7 @@ class GcpAgentDaemon:
                 self.tunnel = rwg.GpuSshColabTunnel(self.gpussh_path)
                 url = self.tunnel.start_and_wait_url(timeout=self.args.url_timeout)
                 rwg.update_env_jupyter_url(self.env_path, url)
+                self._tunnel_probe_failures = 0
                 return jrr.JupyterRemoteClient(raw_url=url, verify_ssl=(not self.args.insecure))
             except Exception as e:
                 print(f'[Daemon Warning] Failed to open managed gpussh tunnel: {e}', flush=True)
