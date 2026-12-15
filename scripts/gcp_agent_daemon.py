@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""
+GCP VM Control-Plane Daemon for CIFAR-10 Cloud Lab
+
+Bridges the private GCP VM (`cifar10-controller`), GCS (`ArtifactStore`),
+the remote GPU server (`gpu.aimpast.com`), and the Gemini Error Analyzer:
+  1. Reuses an already-live Jupyter tunnel in `.env` (such as a running tmux session)
+     or optionally opens its own `GpuSshColabTunnel`.
+  2. Polls `control/commands/*.json` in GCS for Web / MCP / Agent actions
+     (`start_phase1`, `start_phase2`, `retrain_models`, `optimize_ensemble`,
+      `run_analysis`, `pull_artifacts`, `stop`).
+  3. Periodically syncs `live_status.json`, `*_val_history.json`, `final_summary.json`,
+     `ensemble_opt_summary.json`, `train.log`, and `plots/*.png` to GCS.
+  4. Automatically runs Gemini error analysis upon run completion and, when
+     `auto_loop_enabled` is turned on, autonomously executes the recommended
+     next step (`start_phase2` / `optimize_ensemble`) up to `max_auto_steps`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / 'scripts'))
+sys.path.insert(0, str(REPO_ROOT / 'web'))
+
+import jupyter_remote_runner as jrr  # noqa: E402
+import run_with_gpussh as rwg  # noqa: E402
+from app.analyzer import run_gemini_analysis  # noqa: E402
+from app.store import ArtifactStore  # noqa: E402
+
+TRAIN_SCRIPT = REPO_ROOT / 'scripts' / 'train_cifar10_998.py'
+OPT_SCRIPT = REPO_ROOT / 'scripts' / 'optimize_ensemble.py'
+
+
+def _probe_jupyter_url(raw_url: str, insecure: bool = False) -> bool:
+    if not raw_url:
+        return False
+    try:
+        base_url, token = jrr.parse_jupyter_url(raw_url)
+        api_url = f'{base_url}/api'
+        if token:
+            api_url = f"{api_url}?token={urllib.parse.quote(token, safe='')}"
+        headers = {'Authorization': f'token {token}'} if token else {}
+        ctx = ssl.create_default_context()
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(api_url, headers=headers, method='GET')
+        with urllib.request.urlopen(req, timeout=3, context=ctx) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _sync_local_dir_to_store(local_dir: Path, store: ArtifactStore) -> list[str]:
+    synced: list[str] = []
+    if not local_dir.is_dir():
+        return synced
+
+    single_files = [
+        ('final_summary.json', 'application/json; charset=utf-8'),
+        ('train_status.json', 'application/json; charset=utf-8'),
+        ('ensemble_opt_summary.json', 'application/json; charset=utf-8'),
+        ('train.log', 'text/plain; charset=utf-8'),
+    ]
+    for fn, ctype in single_files:
+        p = local_dir / fn
+        if p.is_file():
+            store.write_bytes(fn, p.read_bytes(), content_type=ctype)
+            synced.append(fn)
+
+    metrics_dir = local_dir / 'metrics'
+    if metrics_dir.is_dir():
+        for p in sorted(metrics_dir.glob('*_val_history.json')):
+            rel = f'metrics/{p.name}'
+            store.write_bytes(rel, p.read_bytes(), content_type='application/json; charset=utf-8')
+            synced.append(rel)
+
+    plots_dir = local_dir / 'plots'
+    if plots_dir.is_dir():
+        for p in sorted(plots_dir.glob('*.png')):
+            rel = f'plots/{p.name}'
+            store.write_bytes(rel, p.read_bytes(), content_type='image/png')
+            synced.append(rel)
+
+    return synced
+
+
+def _run_remote_optimize_ensemble(client: jrr.JupyterRemoteClient, remote_work_dir: str) -> dict[str, Any]:
+    if not OPT_SCRIPT.is_file():
+        raise FileNotFoundError(f'Missing optimize_ensemble.py at {OPT_SCRIPT}')
+    raw_bytes = OPT_SCRIPT.read_bytes()
+    encoded = base64.b64encode(zlib.compress(raw_bytes, level=9)).decode('ascii')
+    work_expr = jrr._remote_work_dir_expr(remote_work_dir)
+
+    code = f"""
+import base64, json, os, subprocess, sys, zlib
+work_dir = {work_expr}
+cloud_dir = os.path.join(work_dir, 'cifar10_cloud')
+ckpt_dir = os.path.join(work_dir, 'checkpoints_v4_998')
+os.makedirs(cloud_dir, exist_ok=True)
+opt_path = os.path.join(cloud_dir, 'optimize_ensemble.py')
+with open(opt_path + '.tmp', 'wb') as f:
+    f.write(zlib.decompress(base64.b64decode({encoded!r})))
+os.replace(opt_path + '.tmp', opt_path)
+
+proc = subprocess.run(
+    [sys.executable, '-u', opt_path, '--ckpt-dir', ckpt_dir],
+    cwd=work_dir,
+    capture_output=True,
+    text=True,
+    timeout=180,
+)
+summary = None
+sum_path = os.path.join(ckpt_dir, 'ensemble_opt_summary.json')
+if os.path.isfile(sum_path):
+    with open(sum_path, 'r', encoding='utf-8') as f:
+        summary = json.load(f)
+print({jrr.REMOTE_EXEC_MARKER!r} + json.dumps({{
+    'returncode': proc.returncode,
+    'stdout': proc.stdout[-2000:],
+    'stderr': proc.stderr[-2000:],
+    'summary': summary,
+}}, ensure_ascii=False))
+"""
+    res = client.execute_json(code, exec_timeout=210)
+    if res.get('returncode') != 0:
+        raise RuntimeError(
+            f"optimize_ensemble.py exited with {res.get('returncode')}:\n"
+            f"{res.get('stdout', '')}\n{res.get('stderr', '')}"
+        )
+    return res
+
+
+def _run_remote_pull_and_sync(
+    client: jrr.JupyterRemoteClient,
+    remote_work_dir: str,
+    local_out_dir: Path,
+    store: ArtifactStore,
+) -> list[str]:
+    jrr.pull_artifacts(
+        client,
+        remote_work_dir=remote_work_dir,
+        local_out_dir=local_out_dir,
+        include_weights=False,
+        gcs_bucket='',
+    )
+    return _sync_local_dir_to_store(local_out_dir, store)
+
+
+def _pull_extra_opt_summary(client: jrr.JupyterRemoteClient, remote_work_dir: str, local_out_dir: Path, store: ArtifactStore) -> None:
+    work_expr = jrr._remote_work_dir_expr(remote_work_dir)
+    code = f"""
+import json, os
+work_dir = {work_expr}
+p = os.path.join(work_dir, 'checkpoints_v4_998', 'ensemble_opt_summary.json')
+obj = None
+if os.path.isfile(p):
+    with open(p, 'r', encoding='utf-8') as f:
+        obj = json.load(f)
+print({jrr.REMOTE_EXEC_MARKER!r} + json.dumps({{'summary': obj}}, ensure_ascii=False))
+"""
+    res = client.execute_json(code, exec_timeout=60)
+    summary = res.get('summary')
+    if isinstance(summary, dict):
+        local_out_dir.mkdir(parents=True, exist_ok=True)
+        out_p = local_out_dir / 'ensemble_opt_summary.json'
+        out_p.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        store.write_json('ensemble_opt_summary.json', summary)
+
+
+class GcpAgentDaemon:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.env_path = Path(args.env_file)
+        self.output_dir = Path(args.output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.gpussh_path = Path(args.gpussh_path)
+        self.store = ArtifactStore(gcs_bucket=args.gcs_bucket, local_dir=args.local_store)
+        self.tunnel: rwg.GpuSshColabTunnel | None = None
+        self.last_status_sync = 0.0
+
+    def close(self) -> None:
+        if self.tunnel is not None:
+            self.tunnel.stop()
+            self.tunnel = None
+
+    def get_client(self, allow_launch_tunnel: bool = False) -> jrr.JupyterRemoteClient | None:
+        # 1. Reuse active tunnel from .env (e.g. existing tmux run)
+        live_url = rwg._get_live_env_url(self.env_path, insecure=self.args.insecure)
+        if not live_url:
+            env_url = os.environ.get('JUPYTER_RUNTIME_URL', '').strip()
+            if _probe_jupyter_url(env_url, insecure=self.args.insecure):
+                live_url = env_url
+
+        if live_url:
+            return jrr.JupyterRemoteClient(
+                raw_url=live_url,
+                token=os.environ.get('JUPYTER_TOKEN', ''),
+                timeout=30,
+                verify_ssl=(not self.args.insecure),
+                cookie=os.environ.get('JUPYTER_COOKIE', ''),
+            )
+
+        # 2. Check our own managed tunnel if active
+        if self.tunnel is not None and self.tunnel.is_alive() and self.tunnel.detected_url:
+            if _probe_jupyter_url(self.tunnel.detected_url, insecure=self.args.insecure):
+                return jrr.JupyterRemoteClient(
+                    raw_url=self.tunnel.detected_url,
+                    verify_ssl=(not self.args.insecure),
+                )
+            self.tunnel.stop()
+            self.tunnel = None
+
+        # 3. Launch managed gpussh tunnel only when explicitly allowed and script exists
+        if allow_launch_tunnel and self.args.manage_tunnel and self.gpussh_path.is_file():
+            try:
+                self.tunnel = rwg.GpuSshColabTunnel(self.gpussh_path)
+                url = self.tunnel.start_and_wait_url(timeout=self.args.url_timeout)
+                rwg.update_env_jupyter_url(self.env_path, url)
+                return jrr.JupyterRemoteClient(raw_url=url, verify_ssl=(not self.args.insecure))
+            except Exception as e:
+                print(f'[Daemon Warning] Failed to open managed gpussh tunnel: {e}', flush=True)
+                self.close()
+        return None
+
+    def run_analysis_and_save(self) -> dict[str, Any]:
+        bundle = self.store.get_all_metrics_bundle()
+        report = run_gemini_analysis(
+            bundle,
+            api_key=os.environ.get('GEMINI_API_KEY', ''),
+            model=os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash'),
+        )
+        self.store.write_json('analysis/latest_report.json', report)
+        self.store.write_text('analysis/latest_report.md', report.get('markdown', '') + '\n')
+
+        analysis_dir = self.output_dir / 'analysis'
+        analysis_dir.mkdir(parents=True, exist_ok=True)
+        (analysis_dir / 'latest_report.json').write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8'
+        )
+        (analysis_dir / 'latest_report.md').write_text(report.get('markdown', '') + '\n', encoding='utf-8')
+        return report
+
+    def sync_remote_status(self) -> dict[str, Any] | None:
+        client = self.get_client(allow_launch_tunnel=False)
+        if client is None:
+            return None
+        try:
+            st = jrr.fetch_remote_status(client, self.args.remote_work_dir, log_lines=30)
+            self.store.write_json('live_status.json', st)
+            ts = st.get('train_status')
+            if isinstance(ts, dict):
+                self.store.write_json('train_status.json', ts)
+            _run_remote_pull_and_sync(client, self.args.remote_work_dir, self.output_dir, self.store)
+            _pull_extra_opt_summary(client, self.args.remote_work_dir, self.output_dir, self.store)
+            return st
+        except Exception as e:
+            print(f'[Daemon Warning] Status sync error: {e}', flush=True)
+            return None
+
+    def execute_command(self, cmd: dict[str, Any]) -> None:
+        action = cmd.get('action', '')
+        params = cmd.get('params') or {}
+        print(f"[Daemon] Executing command {cmd.get('id')} ({action}) params={params}", flush=True)
+
+        cmd['status'] = 'running'
+        self.store.update_command(cmd)
+
+        try:
+            if action == 'run_analysis':
+                rep = self.run_analysis_and_save()
+                cmd['status'] = 'completed'
+                cmd['result'] = f"source={rep.get('source')} recommended={rep.get('recommended_action')}"
+                self.store.update_command(cmd)
+                return
+
+            if action == 'set_auto_loop':
+                cfg = self.store.update_config(params)
+                cmd['status'] = 'completed'
+                cmd['result'] = json.dumps(cfg, ensure_ascii=False)
+                self.store.update_command(cmd)
+                return
+
+            client = self.get_client(allow_launch_tunnel=(action in ('start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble')))
+            if client is None:
+                raise RuntimeError('Active Jupyter tunnel unavailable on gpu.aimpast.com')
+
+            if action == 'pull_artifacts':
+                synced = _run_remote_pull_and_sync(client, self.args.remote_work_dir, self.output_dir, self.store)
+                _pull_extra_opt_summary(client, self.args.remote_work_dir, self.output_dir, self.store)
+                cmd['status'] = 'completed'
+                cmd['result'] = f'synced {len(synced)} files'
+                self.store.update_command(cmd)
+                return
+
+            if action == 'stop':
+                ns = argparse.Namespace(remote_work_dir=self.args.remote_work_dir)
+                jrr.cmd_stop(client, ns)
+                cmd['status'] = 'completed'
+                cmd['result'] = 'stop signal sent'
+                self.store.update_command(cmd)
+                return
+
+            if action == 'optimize_ensemble':
+                res = _run_remote_optimize_ensemble(client, self.args.remote_work_dir)
+                summary = res.get('summary')
+                if isinstance(summary, dict):
+                    self.store.write_json('ensemble_opt_summary.json', summary)
+                    (self.output_dir / 'ensemble_opt_summary.json').write_text(
+                        json.dumps(summary, indent=2, ensure_ascii=False) + '\n', encoding='utf-8'
+                    )
+                rep = self.run_analysis_and_save()
+                cmd['status'] = 'completed'
+                cmd['result'] = f"ensemble optimized; next={rep.get('recommended_action')}"
+                self.store.update_command(cmd)
+                return
+
+            if action in ('start_phase1', 'start_phase2', 'retrain_models'):
+                models = params.get('models')
+                models_arg = ','.join(models) if isinstance(models, list) and models else 'all'
+                phase1_only = (action == 'start_phase1') or bool(params.get('phase1_only', False))
+                force_retrain = bool(params.get('force_retrain', False))
+                if action == 'retrain_models' and 'force_retrain' not in params:
+                    force_retrain = True
+
+                run_args = argparse.Namespace(
+                    script=str(TRAIN_SCRIPT),
+                    no_deploy=False,
+                    phase1_only=phase1_only,
+                    models=models_arg,
+                    force_retrain=force_retrain,
+                    data_dir=str(params.get('data_dir', '')),
+                    dry_run=bool(params.get('dry_run', False)),
+                    remote_gcs_bucket='',
+                    gcs_sync_weights=False,
+                    remote_work_dir=self.args.remote_work_dir,
+                )
+                res = jrr.start_remote_training(client, run_args)
+                cmd['status'] = 'completed'
+                cmd['result'] = f"status={res.get('status')} pid={res.get('pid')}"
+                self.store.update_command(cmd)
+                return
+
+            raise ValueError(f'Unknown command action: {action}')
+        except Exception as e:
+            print(f"[Daemon Error] Command {cmd.get('id')} ({action}) failed: {e}", flush=True)
+            cmd['status'] = 'failed'
+            cmd['error'] = f'{type(e).__name__}: {e}'
+            self.store.update_command(cmd)
+
+    def process_pending_commands(self) -> int:
+        cmds = self.store.list_commands(limit=50)
+        pending = [c for c in cmds if c.get('status') == 'pending']
+        pending.sort(key=lambda x: str(x.get('created_at', '')))
+        for c in pending:
+            self.execute_command(c)
+        return len(pending)
+
+    def maybe_run_completion_loop(self) -> None:
+        final_summary = self.store.read_json('final_summary.json')
+        if not isinstance(final_summary, dict) or not final_summary:
+            return
+        train_status = self.store.read_json('train_status.json') or {}
+        if train_status.get('state') not in ('completed', None, ''):
+            # Avoid running completion loop mid-retrain if train_status says running
+            if train_status.get('state') == 'running':
+                return
+
+        summary_bytes = json.dumps(final_summary, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        summary_hash = hashlib.sha256(summary_bytes).hexdigest()
+
+        daemon_state = self.store.read_json('control/daemon_state.json') or {}
+        if daemon_state.get('last_analyzed_summary_hash') == summary_hash:
+            return
+
+        print('[Daemon] Detected new completed final_summary.json; running Gemini error analysis...', flush=True)
+        report = self.run_analysis_and_save()
+        daemon_state['last_analyzed_summary_hash'] = summary_hash
+        daemon_state['last_analyzed_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.store.write_json('control/daemon_state.json', daemon_state)
+
+        webhook_url = self.args.webhook_url or os.environ.get('WEBHOOK_URL', '')
+        if webhook_url:
+            jrr.send_webhook(
+                webhook_url,
+                f"[CIFAR-10 Lab] 自動解析完了: {report.get('headline')} | 推奨={report.get('recommended_action')}",
+            )
+
+        cfg = self.store.get_config()
+        rec_action = report.get('recommended_action', 'done')
+        steps_done = int(cfg.get('auto_steps_executed', 0))
+        max_steps = int(cfg.get('max_auto_steps', 2))
+
+        if cfg.get('auto_loop_enabled') and steps_done < max_steps and rec_action in ('start_phase2', 'optimize_ensemble'):
+            print(
+                f"[Auto-Loop] Enqueuing recommended action {rec_action!r} "
+                f"({steps_done + 1}/{max_steps})",
+                flush=True,
+            )
+            queued = self.store.enqueue_command(
+                action=rec_action,
+                params=report.get('recommended_params') or {},
+                source='auto-loop',
+            )
+            self.store.update_config({'auto_steps_executed': steps_done + 1})
+            history = self.store.read_json('analysis/auto_loop_history.json')
+            if not isinstance(history, list):
+                history = []
+            history.append({
+                'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                'step': steps_done + 1,
+                'summary_hash': summary_hash,
+                'recommended_action': rec_action,
+                'command_id': queued['id'],
+            })
+            self.store.write_json('analysis/auto_loop_history.json', history)
+
+    def run(self) -> int:
+        print(
+            f'[Daemon] Starting CIFAR-10 GCP Agent Daemon | store={self.store.mode} '
+            f'({self.store.bucket_name or self.store.base_prefix}) | manage_tunnel={self.args.manage_tunnel}',
+            flush=True,
+        )
+        try:
+            while True:
+                cfg = self.store.get_config()
+                poll_interval = int(self.args.poll_interval or cfg.get('poll_interval_sec', 15))
+                status_interval = int(self.args.status_interval or cfg.get('status_interval_sec', 60))
+
+                now = time.monotonic()
+                if self.args.once or (now - self.last_status_sync >= status_interval):
+                    self.sync_remote_status()
+                    self.last_status_sync = time.monotonic()
+
+                self.process_pending_commands()
+                self.maybe_run_completion_loop()
+                # Execute any auto-loop command enqueued by maybe_run_completion_loop on the same pass in --once mode
+                if self.args.once:
+                    self.process_pending_commands()
+                    break
+
+                time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            print('\n[Daemon] Interrupted; shutting down cleanly.', flush=True)
+        finally:
+            self.close()
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description='GCP VM Control-Plane Daemon for CIFAR-10 Cloud Lab')
+    p.add_argument('--env-file', default=str(REPO_ROOT / '.env'), help='Path to .env file')
+    p.add_argument('--gcs-bucket', default='', help='GCS bucket URI (e.g. gs://bucket/runs/v4_998)')
+    p.add_argument('--local-store', default='', help='Optional local directory store instead of GCS (for offline testing)')
+    p.add_argument('--output-dir', default=str(REPO_ROOT / 'remote_outputs'), help='Local directory for pulled artifacts')
+    p.add_argument('--remote-work-dir', default='', help='Optional remote work dir override')
+    p.add_argument('--gpussh-path', default=str(rwg.DEFAULT_GPUSSH_PATH), help='Path to gpussh.py')
+    p.add_argument('--poll-interval', type=int, default=0, help='Command poll interval seconds (0=use config, default 15)')
+    p.add_argument('--status-interval', type=int, default=0, help='Status sync interval seconds (0=use config, default 60)')
+    p.add_argument('--url-timeout', type=int, default=120, help='Tunnel startup timeout seconds')
+    p.add_argument('--no-manage-tunnel', dest='manage_tunnel', action='store_false', help='Do not spawn gpussh.py colab if no live tunnel exists')
+    p.set_defaults(manage_tunnel=True)
+    p.add_argument('--insecure', action='store_true', help='Skip TLS verification for Jupyter URL')
+    p.add_argument('--webhook-url', default='', help='Optional Discord/Slack webhook URL')
+    p.add_argument('--once', action='store_true', help='Run one poll/sync cycle and exit')
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    jrr.load_dotenv_file(args.env_file)
+    if not args.gcs_bucket and not args.local_store:
+        args.gcs_bucket = os.environ.get('GCS_BUCKET', '').strip()
+    if not args.remote_work_dir:
+        args.remote_work_dir = os.environ.get('REMOTE_WORK_DIR', '').strip()
+    if not args.gcs_bucket and not args.local_store:
+        raise SystemExit('[Error] --gcs-bucket (or GCS_BUCKET in .env) or --local-store is required.')
+
+    daemon = GcpAgentDaemon(args)
+    return daemon.run()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

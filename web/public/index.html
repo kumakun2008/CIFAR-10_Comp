@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CIFAR-10 Cloud Lab — 学習監視・Gemini誤差分析・遠隔制御</title>
+  <meta name="description" content="GCS連携 CIFAR-10 99.8%アンサンブル学習のリアルタイム監視、Gemini誤差分析、Val-Onlyアンサンブル最適化、およびMeta Muse / MCPエージェント連携コンソール" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-title-block">
+        <p class="eyebrow">GCS CONTROL PLANE · GPU.AIMPAST.COM</p>
+        <h1>CIFAR-10 Cloud Lab</h1>
+      </div>
+      <div class="header-actions">
+        <span id="connection-state" class="status-text" aria-live="polite">接続確認中…</span>
+        <label class="switch-inline" for="toggle-autorefresh">
+          <input type="checkbox" id="toggle-autorefresh" checked aria-label="30秒ごとの自動更新を有効化" />
+          <span>30s 自動更新</span>
+        </label>
+        <button type="button" id="btn-refresh" class="btn btn-secondary" aria-label="今すぐ最新データを再取得">最新取得</button>
+        <button type="button" id="btn-change-key" class="btn btn-ghost hidden" aria-label="APIキー設定を変更">APIキー</button>
+      </div>
+    </div>
+  </header>
+
+  <section id="auth-banner" class="auth-bar hidden" aria-label="API認証">
+    <div class="container auth-inner">
+      <div>
+        <strong>API キーが必要です</strong>
+        <span class="muted">Cloud Run の <code>DASHBOARD_API_KEY</code> を入力すると、データ取得・Gemini 解析・遠隔操作が有効になります。</span>
+      </div>
+      <form id="auth-form" class="auth-form">
+        <input type="password" id="input-api-key" placeholder="Bearer API Key を入力" autocomplete="off" aria-label="Dashboard API Key" required />
+        <button type="submit" id="btn-unlock" class="btn btn-primary">接続する</button>
+      </form>
+    </div>
+  </section>
+
+  <main class="container main-content">
+    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Primary KPI Strip -->
+    <section class="kpi-strip" aria-label="主要メトリクス">
+      <article class="sheet kpi-item">
+        <span class="kpi-label">Final Test 最良精度</span>
+        <div id="kpi-test-acc" class="kpi-value mono">--</div>
+        <p id="kpi-test-sub" class="kpi-sub">Phase 完了待ち</p>
+      </article>
+      <article class="sheet kpi-item">
+        <span class="kpi-label">Phase 1 Val 最良精度</span>
+        <div id="kpi-val-acc" class="kpi-value mono">--</div>
+        <p id="kpi-val-sub" class="kpi-sub">45k/5k リークなし評価</p>
+      </article>
+      <article class="sheet kpi-item">
+        <span class="kpi-label">GPU / VRAM / 状態</span>
+        <div id="kpi-gpu" class="kpi-value mono">--</div>
+        <p id="kpi-gpu-sub" class="kpi-sub">ライブ状態待機中</p>
+      </article>
+      <article class="sheet kpi-item">
+        <span class="kpi-label">自律実験ループ</span>
+        <div id="kpi-autoloop" class="kpi-value mono">OFF</div>
+        <p id="kpi-autoloop-sub" class="kpi-sub">実行回数: 0 / 2</p>
+      </article>
+    </section>
+
+    <!-- Model Matrix + Epoch Chart -->
+    <section class="grid-two">
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>モデル別進捗・精度マトリクス</h2>
+            <p class="sheet-sub">4系統アーキテクチャ (224→336px Progressive)</p>
+          </div>
+          <span id="phase-indicator" class="meta-mono mono">-</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>モデル</th>
+                <th>Phase 1</th>
+                <th>Phase 2</th>
+                <th class="num">Val Best</th>
+                <th class="num">Test 8v</th>
+              </tr>
+            </thead>
+            <tbody id="model-matrix-body">
+              <tr><td colspan="5" class="empty-cell">データを読み込み中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>Validation 推移曲線</h2>
+            <p class="sheet-sub">エポックごとの収束比較</p>
+          </div>
+          <div class="segmented" role="group" aria-label="グラフ指標切替">
+            <button type="button" id="btn-chart-acc" class="seg-btn active" aria-pressed="true">Val Acc %</button>
+            <button type="button" id="btn-chart-nll" class="seg-btn" aria-pressed="false">Val NLL</button>
+          </div>
+        </div>
+        <div id="svg-epoch-chart" class="chart-box" aria-label="Validation精度・損失曲線"></div>
+      </article>
+    </section>
+
+    <!-- Ensemble Comparison + Per-Class Errors -->
+    <section class="grid-two">
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>アンサンブル手法別比較</h2>
+            <p class="sheet-sub">2-View / 8-View TTA × 確率平均 / PoE + Val最適化</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>方式</th>
+                <th class="num">Val Acc</th>
+                <th class="num">Test Acc</th>
+                <th class="num">誤分類</th>
+                <th class="num">Test NLL</th>
+              </tr>
+            </thead>
+            <tbody id="ensemble-table-body">
+              <tr><td colspan="5" class="empty-cell">評価完了後に表示されます</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>クラス別 Validation 誤分類数</h2>
+            <p class="sheet-sub">5,000 枚中のクラス別エラー分布（テストデータ非参照）</p>
+          </div>
+        </div>
+        <div id="class-error-chart" class="bar-list">
+          <p class="empty-cell">Phase 1 評価完了後に表示されます</p>
+        </div>
+      </article>
+    </section>
+
+    <!-- Gemini Analysis & Remote Control -->
+    <section class="grid-two">
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>Gemini 誤差分析 &amp; 次実験提案</h2>
+            <p id="analysis-meta" class="sheet-sub">未解析</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-run-analysis" class="btn btn-primary" aria-label="Gemini誤差分析を実行">解析を実行</button>
+            <button type="button" id="btn-apply-recommendation" class="btn btn-secondary hidden" aria-label="Geminiの推奨アクションをキューに投入">推奨アクションを実行</button>
+          </div>
+        </div>
+        <div id="analysis-report-body" class="markdown-body">
+          <p class="muted">「解析を実行」を押すと、現在の GCS メトリクスから誤差分析レポートと次の一手を生成します。</p>
+        </div>
+      </article>
+
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>遠隔コマンドキュー &amp; 自律ループ制御</h2>
+            <p class="sheet-sub">GCS コマンドキュー経由で GCP VM から gpu.aimpast.com を操作</p>
+          </div>
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">対象モデル選択（再学習・Phase指定用）</div>
+          <div class="checkbox-group" role="group" aria-label="対象モデル選択">
+            <label><input type="checkbox" name="target-model" value="dinov2" checked /> DINOv2-L</label>
+            <label><input type="checkbox" name="target-model" value="eva02" checked /> EVA-02-L</label>
+            <label><input type="checkbox" name="target-model" value="siglip2" checked /> SigLIP2-SO400M</label>
+            <label><input type="checkbox" name="target-model" value="convnext" checked /> ConvNeXt-L</label>
+            <label class="force-check"><input type="checkbox" id="chk-force-retrain" /> キャッシュ無視で再学習</label>
+          </div>
+
+          <div class="action-grid">
+            <button type="button" id="btn-start-phase2" class="btn btn-primary" aria-label="Phase 2 50k全量学習を開始">Phase 2 (50k) 実行</button>
+            <button type="button" id="btn-optimize-ensemble" class="btn btn-secondary" aria-label="Val-Onlyアンサンブル重み最適化を実行">Val重み最適化</button>
+            <button type="button" id="btn-retrain-models" class="btn btn-secondary" aria-label="選択モデルを再学習">選択モデル再学習</button>
+            <button type="button" id="btn-start-phase1" class="btn btn-secondary" aria-label="Phase 1 45k学習を実行">Phase 1 のみ実行</button>
+            <button type="button" id="btn-pull-artifacts" class="btn btn-secondary" aria-label="最新結果をGCSへ同期回収">結果を回収/同期</button>
+            <button type="button" id="btn-stop-training" class="btn btn-danger" aria-label="実行中の学習を安全停止">学習を安全停止</button>
+          </div>
+        </div>
+
+        <div class="control-block divider-top">
+          <div class="autoloop-row">
+            <label class="switch-inline" for="chk-autoloop">
+              <input type="checkbox" id="chk-autoloop" aria-label="自律実験ループを有効化" />
+              <span>完了後に Gemini 推奨アクションを自動実行</span>
+            </label>
+            <label class="steps-input">
+              <span>上限回数</span>
+              <input type="number" id="input-max-steps" min="0" max="20" value="2" aria-label="自律ループの最大ステップ数" />
+            </label>
+            <button type="button" id="btn-save-config" class="btn btn-secondary">設定保存</button>
+          </div>
+        </div>
+
+        <div class="table-wrap divider-top">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>時刻</th>
+                <th>アクション</th>
+                <th>経路</th>
+                <th>状態</th>
+              </tr>
+            </thead>
+            <tbody id="command-history-body">
+              <tr><td colspan="4" class="empty-cell">コマンド履歴はまだありません</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- Protected Plots + Train Log -->
+    <section class="grid-two">
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>診断プロット（GCS 保存 PNG）</h2>
+            <p class="sheet-sub">学習曲線・混同行列・高確信度誤分類トップ25</p>
+          </div>
+        </div>
+        <div id="plots-gallery" class="plots-grid">
+          <p class="empty-cell">グラフが GCS に同期されるとここに表示されます</p>
+        </div>
+      </article>
+
+      <article class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h2>ライブ train.log（末尾）</h2>
+            <p class="sheet-sub">GCP デーモンによる定期同期ログ</p>
+          </div>
+        </div>
+        <pre id="train-log-pre" class="log-box mono">ログ待機中…</pre>
+      </article>
+    </section>
+
+    <!-- Meta Muse / MCP / OpenAPI Integration -->
+    <section class="sheet" aria-label="Meta Museおよびエージェント連携設定">
+      <div class="sheet-head">
+        <div>
+          <h2>Meta Muse / OpenAPI / MCP 連携情報</h2>
+          <p class="sheet-sub">WebMCP 対応ブラウザ、Meta Muse（Browser / Custom Connector / Remote MCP）、または Muse Code / Claude / Gemini から接続できます</p>
+        </div>
+        <span id="webmcp-status" class="meta-mono mono">WebMCP: checking…</span>
+      </div>
+      <div class="integration-grid">
+        <div>
+          <div class="code-label">OpenAPI スキーマ URL（Muse Custom Connector / GPT Actions 用）</div>
+          <div class="copy-row">
+            <code id="code-openapi-url" class="mono"></code>
+            <button type="button" class="btn btn-ghost btn-copy" data-target="code-openapi-url">コピー</button>
+          </div>
+
+          <div class="code-label">curl テスト例（REST API）</div>
+          <div class="copy-row">
+            <code id="code-curl-example" class="mono"></code>
+            <button type="button" class="btn btn-ghost btn-copy" data-target="code-curl-example">コピー</button>
+          </div>
+        </div>
+        <div>
+          <div class="code-label">Streamable HTTP MCP 設定 JSON（Remote MCP 対応クライアント用）</div>
+          <div class="copy-row">
+            <pre id="code-mcp-config" class="code-block mono"></pre>
+            <button type="button" class="btn btn-ghost btn-copy" data-target="code-mcp-config">コピー</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
