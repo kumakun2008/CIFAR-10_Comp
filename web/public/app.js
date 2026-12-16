@@ -6,11 +6,17 @@
   const REFRESH_INTERVAL_MS = 15000;
 
   const MODEL_META = [
-    { key: 'dinov2', shortName: 'DINOv2-L', alias: 'dinov2_large_336', color: '#1d4ed8' },
-    { key: 'eva02', shortName: 'EVA-02-L', alias: 'eva02_large_336', color: '#047857' },
-    { key: 'siglip2', shortName: 'SigLIP2-SO400M', alias: 'siglip2_so400m_336', color: '#b45309' },
-    { key: 'convnext', shortName: 'ConvNeXt-L', alias: 'convnext_large_336', color: '#52525b' },
+    { key: 'eva02', shortName: 'EVA-02-L', alias: 'eva02_large_336', v5Alias: 'v5_eva02', color: '#047857' },
+    { key: 'dinov3', shortName: 'DINOv3-L', alias: 'dinov3_large', v5Alias: 'v5_dinov3', color: '#7c3aed' },
+    { key: 'dinov2', shortName: 'DINOv2-L', alias: 'dinov2_large_336', v5Alias: 'v5_dinov2', color: '#1d4ed8' },
+    { key: 'siglip2', shortName: 'SigLIP2-SO400M', alias: 'siglip2_so400m_336', v5Alias: 'v5_siglip2', color: '#b45309' },
+    { key: 'convnext', shortName: 'ConvNeXt-L', alias: 'convnext_large_336', v5Alias: 'v5_convnext', color: '#52525b' },
   ];
+
+  function getModelHistory(hists, m) {
+    if (!hists) return null;
+    return hists[`${m.v5Alias}_history.json`] || hists[`${m.alias}_val_history.json`] || hists[m.shortName] || null;
+  }
 
   const state = {
     apiKey: localStorage.getItem(STORAGE_KEY) || '',
@@ -200,7 +206,7 @@
       countTxt = parsed.model ? `現在: ${parsed.model}` : `${evalCount}/${MODEL_META.length}`;
     } else if (typeof parsed.step_pct === 'number' && parsed.step_pct < 100) {
       pct = parsed.step_pct;
-      titleTxt = `${parsed.model || '-'} · Ep ${parsed.epoch || '-'}/${parsed.total_epochs || 7} ${parsed.stage || ''} (${parsed.resolution_px || '-'}px)`;
+      titleTxt = `${parsed.model || '-'} · Ep ${parsed.epoch || '-'}/${parsed.total_epochs || 10} ${parsed.stage || ''} (${parsed.resolution_px || '-'}px)`;
       countTxt = `${parsed.step ?? '-'} / ${parsed.total_steps ?? '-'} steps (${pct}%)`;
     } else if (parsed.last_epoch_summary) {
       pct = 100;
@@ -218,8 +224,8 @@
     $('live-step-count').textContent = countTxt;
 
     const epText = parsed.model
-      ? `${parsed.model} · Ep${parsed.epoch ?? '-'}/${parsed.total_epochs ?? 7} (${parsed.resolution_px ?? '-'}px)`
-      : (ts.current_model ? `${ts.current_model} · Ep${ts.current_epoch || 0}/7` : '-');
+      ? `${parsed.model} · Ep${parsed.epoch ?? '-'}/${parsed.total_epochs ?? 10} (${parsed.resolution_px ?? '-'}px)`
+      : (ts.current_model ? `${ts.current_model} · Ep${ts.current_epoch || 0}/${ts.total_epochs || 10}` : '-');
     $('pm-model-ep').textContent = epText;
 
     if (typeof parsed.live_loss === 'number' && typeof parsed.live_acc_pct === 'number') {
@@ -241,7 +247,7 @@
     let topAcc = typeof tel.best_single_val_acc === 'number' ? tel.best_single_val_acc : null;
     let topName = tel.best_single_model || '';
     MODEL_META.forEach((m) => {
-      const h = hists[`${m.alias}_val_history.json`];
+      const h = getModelHistory(hists, m);
       if (h && typeof h.best_valid_acc === 'number' && (topAcc === null || h.best_valid_acc > topAcc)) {
         topAcc = h.best_valid_acc;
         topName = m.shortName;
@@ -263,14 +269,16 @@
     $('model-mini-grid').innerHTML = MODEL_META.map((m) => {
       const ck = ckptMap[m.shortName] || {};
       const tm = tsModels[m.shortName] || {};
-      const histObj = hists[`${m.alias}_val_history.json`] || {};
+      const histObj = getModelHistory(hists, m) || {};
 
       const bestVal = typeof histObj.best_valid_acc === 'number'
         ? histObj.best_valid_acc
         : (typeof tm.best_val_acc === 'number' ? tm.best_val_acc : null);
+      const bestLoss = typeof histObj.best_valid_loss === 'number' ? histObj.best_valid_loss : null;
       const bestEp = histObj.best_epoch || tm.best_epoch;
       const valStr = bestVal !== null ? `${(bestVal * 100).toFixed(2)}%` : '--';
       const epStr = bestEp ? `@Ep${bestEp}` : '';
+      const accTitle = bestLoss !== null ? `Val NLL ${bestLoss.toFixed(4)}` : '';
 
       const p1Raw = ck.phase1 || tm.phase1 || '未着手';
       const p1Label = p1Raw.includes('完了') || p1Raw === 'completed'
@@ -284,7 +292,7 @@
         <article class="sheet model-mini-card ${isActive ? 'active' : ''}">
           <div class="model-mini-top">
             <span class="model-mini-name">${escapeHtml(m.shortName)}</span>
-            <span class="model-mini-acc mono">${escapeHtml(valStr)} <small class="muted">${escapeHtml(epStr)}</small></span>
+            <span class="model-mini-acc mono" title="${escapeHtml(accTitle)}">${escapeHtml(valStr)} <small class="muted">${escapeHtml(epStr)}</small></span>
           </div>
           <div class="model-mini-phases">
             ${statusTag(p1Label)}
@@ -369,7 +377,16 @@
     let best = null;
     for (const [k, v] of Object.entries(summaryMap)) {
       if (!v || typeof v.acc !== 'number') continue;
-      if (!best || v.acc > best.acc || (v.acc === best.acc && v.nll < best.nll)) {
+      if (!best) {
+        best = Object.assign({ method: k }, v);
+        continue;
+      }
+      const hasNll = typeof v.nll === 'number' && typeof best.nll === 'number';
+      if (hasNll) {
+        if (v.nll < best.nll || (v.nll === best.nll && v.acc > best.acc)) {
+          best = Object.assign({ method: k }, v);
+        }
+      } else if (v.acc > best.acc) {
         best = Object.assign({ method: k }, v);
       }
     }
@@ -380,57 +397,84 @@
     const live = statusData.live_status || {};
     const fs = metricsData.final_summary || live.final_summary || {};
     const opt = metricsData.ensemble_opt_summary || {};
+    const frozen = metricsData.v5_frozen_ensemble || {};
+    const s5 = metricsData.v5_stage5_report || {};
 
-    const bestTest = (opt.best_test_result && typeof opt.best_test_result.acc === 'number')
-      ? opt.best_test_result
-      : pickBestEntry(fs.test_ensemble);
+    const s5Test = (s5.test_result && typeof s5.test_result.acc === 'number') ? s5.test_result : null;
+    const bestTest = s5Test
+      || ((opt.best_test_result && typeof opt.best_test_result.acc === 'number') ? opt.best_test_result : null)
+      || pickBestEntry(fs.test_ensemble);
 
     if (bestTest) {
       $('kpi-test-acc').textContent = `${(bestTest.acc * 100).toFixed(2)}%`;
-      $('kpi-test-sub').textContent = `${bestTest.method} · 誤分類 ${bestTest.errors} · NLL ${Number(bestTest.nll).toFixed(4)}`;
+      const methodTxt = bestTest.method || 'Stage 5 Sealed Test';
+      const errTxt = bestTest.errors !== undefined ? `誤分類 ${bestTest.errors}/${bestTest.total || 10000}` : '誤分類 -';
+      const nllTxt = typeof bestTest.nll === 'number' ? ` · NLL ${Number(bestTest.nll).toFixed(4)}` : '';
+      $('kpi-test-sub').textContent = `${methodTxt} · ${errTxt}${nllTxt}`;
+    } else if (opt.test_sealed || frozen.test_sealed) {
+      $('kpi-test-acc').textContent = '封印中';
+      $('kpi-test-sub').textContent = '封印中 (Stage 5 実行までゼロテストリーク)';
     } else {
       $('kpi-test-acc').textContent = '--';
       $('kpi-test-sub').textContent = '最終テスト未実行/実行中';
     }
 
-    const bestVal = pickBestEntry(fs.val_ensemble);
+    const optOof = (opt.best_oof_val_result && typeof opt.best_oof_val_result.acc === 'number')
+      ? Object.assign({ method: opt.best_val_method || 'Nested-CV OOF' }, opt.best_oof_val_result)
+      : null;
+    const bestVal = pickBestEntry(fs.val_ensemble) || optOof;
     if (bestVal) {
       $('kpi-val-acc').textContent = `${(bestVal.acc * 100).toFixed(2)}%`;
-      $('kpi-val-sub').textContent = `${bestVal.method} · 誤分類 ${bestVal.errors}/${bestVal.total || 5000}`;
+      const nllTxt = typeof bestVal.nll === 'number' ? ` · NLL ${Number(bestVal.nll).toFixed(4)}` : '';
+      $('kpi-val-sub').textContent = `${bestVal.method} · 誤分類 ${bestVal.errors ?? '-'}/${bestVal.total || 5000}${nllTxt}`;
     } else {
       $('kpi-val-acc').textContent = '--';
-      $('kpi-val-sub').textContent = 'Phase 1 アンサンブル集計待ち';
+      $('kpi-val-sub').textContent = 'Phase 1 / Nested-CV アンサンブル集計待ち';
     }
 
     const hists = metricsData.val_histories || {};
     let topAcc = null;
+    let topLoss = null;
     let topName = '';
     let topEp = '';
     MODEL_META.forEach((m) => {
-      const h = hists[`${m.alias}_val_history.json`];
-      if (h && typeof h.best_valid_acc === 'number' && (topAcc === null || h.best_valid_acc > topAcc)) {
+      const h = getModelHistory(hists, m);
+      if (!h || typeof h.best_valid_acc !== 'number') return;
+      const loss = typeof h.best_valid_loss === 'number' ? h.best_valid_loss : null;
+      const betterByLoss = loss !== null && topLoss !== null
+        ? (loss < topLoss || (loss === topLoss && h.best_valid_acc > topAcc))
+        : (topAcc === null || h.best_valid_acc > topAcc);
+      if (betterByLoss) {
         topAcc = h.best_valid_acc;
+        topLoss = loss;
         topName = m.shortName;
         topEp = h.best_epoch || '-';
       }
     });
     if (topAcc !== null) {
       $('kpi-single-best').textContent = `${(topAcc * 100).toFixed(2)}%`;
-      $('kpi-single-sub').textContent = `${topName} @ Epoch ${topEp}`;
+      const lossTxt = topLoss !== null ? ` · NLL ${topLoss.toFixed(4)}` : '';
+      $('kpi-single-sub').textContent = `${topName} @ Ep${topEp}${lossTxt}`;
     } else {
       $('kpi-single-best').textContent = '--';
       $('kpi-single-sub').textContent = '学習履歴待ち';
     }
 
-    if (opt.best_val_result && typeof opt.best_val_result.acc === 'number') {
-      const ov = opt.best_val_result;
+    const ov = (opt.best_oof_val_result && typeof opt.best_oof_val_result.acc === 'number')
+      ? Object.assign({ method: opt.best_val_method || 'Nested-CV Cal+Reg' }, opt.best_oof_val_result)
+      : ((opt.best_val_result && typeof opt.best_val_result.acc === 'number') ? opt.best_val_result : null);
+    if (ov) {
       const oofVal = typeof ov.oof_acc === 'number' ? ` · OOF ${(ov.oof_acc * 100).toFixed(2)}%` : '';
-      const wText = formatWeightsShort(opt.weights || ov.weights);
+      const wText = formatWeightsShort(frozen.weights || opt.weights || ov.weights);
       $('kpi-opt-val').textContent = `${(ov.acc * 100).toFixed(2)}%`;
-      $('kpi-opt-sub').textContent = `${ov.method || 'Val-Opt'}${oofVal} · NLL ${Number(ov.nll || 0).toFixed(4)}${wText ? ` · ${wText}` : ''}`;
+      $('kpi-opt-sub').textContent = `${ov.method || 'Nested-CV'}${oofVal} · NLL ${Number(ov.nll || 0).toFixed(4)}${wText ? ` · ${wText}` : ''}`;
+    } else if (frozen && Array.isArray(frozen.models) && frozen.models.length) {
+      const wText = formatWeightsShort(frozen.weights);
+      $('kpi-opt-val').textContent = '凍結済';
+      $('kpi-opt-sub').textContent = `${frozen.best_val_method || 'Frozen v5'}${wText ? ` · ${wText}` : ''}`;
     } else {
       $('kpi-opt-val').textContent = '--';
-      $('kpi-opt-sub').textContent = '「Val重み最適化」で探索可能';
+      $('kpi-opt-sub').textContent = '「Nested-CV最適化」で探索可能';
     }
   }
 
@@ -440,7 +484,7 @@
     const series = [];
 
     MODEL_META.forEach((m) => {
-      const hObj = hists[`${m.alias}_val_history.json`] || hists[m.shortName];
+      const hObj = getModelHistory(hists, m);
       const hist = hObj && hObj.history;
       if (!hist) return;
       const arr = state.chartMetric === 'acc' ? hist.valid_acc : hist.valid_loss;
@@ -450,7 +494,7 @@
     });
 
     if (series.length === 0) {
-      container.innerHTML = '<p class="empty-cell">モデル履歴 (`*_val_history.json`) が届くと曲線を描画します</p>';
+      container.innerHTML = '<p class="empty-cell">モデル履歴 (`*_history.json`) が届くと曲線を描画します</p>';
       return;
     }
 
@@ -518,10 +562,30 @@
   function renderEnsembleTable(metricsData, statusData) {
     const fs = metricsData.final_summary || (statusData.live_status || {}).final_summary || {};
     const opt = metricsData.ensemble_opt_summary || {};
+    const frozen = metricsData.v5_frozen_ensemble || {};
+    const s5 = metricsData.v5_stage5_report || {};
     const valMap = fs.val_ensemble || {};
     const testMap = fs.test_ensemble || {};
 
     const rows = [];
+    if (s5.test_result && typeof s5.test_result.acc === 'number') {
+      const st = s5.test_result;
+      const ov = opt.best_oof_val_result || opt.best_val_result || null;
+      const wText = formatWeightsShort(frozen.weights || opt.weights);
+      rows.push(`
+        <tr>
+          <td>
+            <span class="tag ok">Stage 5</span> ${escapeHtml(st.method || 'Stage 5 Sealed Test')}
+            ${wText ? `<div class="opt-weights">${escapeHtml(wText)}</div>` : ''}
+          </td>
+          <td class="num">${ov && typeof ov.acc === 'number' ? `${(ov.acc * 100).toFixed(2)}%` : '-'}</td>
+          <td class="num"><strong>${(st.acc * 100).toFixed(2)}%</strong></td>
+          <td class="num">${st.errors ?? '-'} / ${st.total ?? 10000}</td>
+          <td class="num">${typeof st.nll === 'number' ? Number(st.nll).toFixed(4) : '-'}</td>
+        </tr>
+      `);
+    }
+
     for (const [k, t] of Object.entries(testMap)) {
       const v = valMap[k];
       rows.push(`
@@ -541,7 +605,7 @@
       for (const [ttaKey, ttaEntry] of Object.entries(opt.by_tta)) {
         const methods = ttaEntry.methods || {};
         for (const [mk, mv] of Object.entries(methods)) {
-          if (!mk.includes('(Val-Opt)')) continue;
+          if (!mk.includes('(Val-Opt') && !mk.includes('Nested-CV')) continue;
           const ttaMatch = !bestValTta || ttaKey === bestValTta || ttaEntry.tta_label === bestValTta || ttaEntry.label === bestValTta || mk.includes(bestValTta);
           const isAdopted = Boolean(bestValMethod && (mk === bestValMethod || bestValMethod.endsWith(mk)) && ttaMatch);
           const weightsObj = mv.weights || ttaEntry.weights || (isAdopted ? opt.weights : null);
@@ -550,20 +614,28 @@
           const oofValAcc = (mv.oof_val && typeof mv.oof_val.acc === 'number')
             ? mv.oof_val.acc
             : (mv.val && typeof mv.val.oof_acc === 'number' ? mv.val.oof_acc : null);
+          const oofNll = (mv.oof_val && typeof mv.oof_val.nll === 'number') ? mv.oof_val.nll : null;
           const oofAccStr = oofValAcc !== null
-            ? `<div class="opt-weights">OOF ${(oofValAcc * 100).toFixed(2)}%</div>`
+            ? `<div class="opt-weights">OOF ${(oofValAcc * 100).toFixed(2)}%${oofNll !== null ? ` · NLL ${Number(oofNll).toFixed(4)}` : ''}</div>`
             : '';
           const adoptedTag = isAdopted ? '<span class="opt-badge">採用</span>' : '';
+          const sealedBadge = opt.test_sealed ? '<span class="muted">封印中 (Stage 5)</span>' : '-';
+          const testAccCell = mv.test ? `<strong>${(mv.test.acc * 100).toFixed(2)}%</strong>` : sealedBadge;
+          const testErrCell = mv.test ? `${mv.test.errors} / ${mv.test.total}` : sealedBadge;
+          const testNllCell = mv.test
+            ? Number(mv.test.nll).toFixed(4)
+            : (oofNll !== null ? `<span class="muted" title="OOF/Val NLL">OOF ${Number(oofNll).toFixed(4)}</span>` : '-');
+          const tagLabel = mk.includes('Nested-CV') ? 'Nested-CV' : 'Val-Opt';
           rows.push(`
             <tr>
               <td>
-                <span class="tag ok">Val-Opt</span> ${escapeHtml(mk)}${adoptedTag}
+                <span class="tag ok">${tagLabel}</span> ${escapeHtml(mk)}${adoptedTag}
                 ${weightsText ? `<div class="opt-weights">${escapeHtml(weightsText)}</div>` : ''}
               </td>
               <td class="num">${valAccStr}${oofAccStr}</td>
-              <td class="num"><strong>${mv.test ? `${(mv.test.acc * 100).toFixed(2)}%` : '-'}</strong></td>
-              <td class="num">${mv.test ? `${mv.test.errors} / ${mv.test.total}` : '-'}</td>
-              <td class="num">${mv.test ? Number(mv.test.nll).toFixed(4) : '-'}</td>
+              <td class="num">${testAccCell}</td>
+              <td class="num">${testErrCell}</td>
+              <td class="num">${testNllCell}</td>
             </tr>
           `);
         }
@@ -577,12 +649,14 @@
 
   function renderDetailPanel(metricsData, statusData) {
     const fs = metricsData.final_summary || (statusData.live_status || {}).final_summary || {};
+    const opt = metricsData.ensemble_opt_summary || {};
+    const s5 = metricsData.v5_stage5_report || {};
     const hists = metricsData.val_histories || {};
-    const singleTest = fs.single_model_test || {};
+    const singleTest = fs.single_model_test || s5.single_model_test || {};
     const parsedEval = ((statusData.telemetry || {}).parsed_log || {}).eval_results || {};
 
     $('detail-model-body').innerHTML = MODEL_META.map((m) => {
-      const hObj = hists[`${m.alias}_val_history.json`] || {};
+      const hObj = getModelHistory(hists, m) || {};
       const ev = parsedEval[m.shortName] || {};
       const evVal = ev.val || {};
       const st = singleTest[m.shortName] || {};
@@ -595,7 +669,9 @@
       const v8 = evVal.tta8 ? `${evVal.tta8.acc_pct.toFixed(2)}%` : '-';
       const t8 = typeof st.tta8_acc === 'number'
         ? `${(st.tta8_acc * 100).toFixed(2)}%`
-        : (ev.test && ev.test.tta8 ? `${ev.test.tta8.acc_pct.toFixed(2)}%` : '-');
+        : (typeof st.acc === 'number'
+          ? `${(st.acc * 100).toFixed(2)}%`
+          : (ev.test && ev.test.tta8 ? `${ev.test.tta8.acc_pct.toFixed(2)}%` : (opt.test_sealed ? '封印中 (Stage 5)' : '-')));
 
       return `
         <tr>
@@ -793,15 +869,28 @@
         },
         {
           name: 'enqueue_training_command',
-          description: 'Queue a remote training/optimization/stop command for the GCP daemon.',
+          description: 'Queue a remote v5 training/stage/optimization/stop command for the GCP daemon.',
           inputSchema: {
             type: 'object',
             properties: {
               action: {
                 type: 'string',
-                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'switch_node', 'self_update', 'stop'],
+                enum: [
+                  'run_stage0', 'run_stage1', 'run_stage2', 'run_stage3', 'run_stage4', 'run_stage5',
+                  'start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble',
+                  'pull_artifacts', 'switch_node', 'self_update', 'stop',
+                ],
               },
               models: { type: 'array', items: { type: 'string' } },
+              folds: { type: 'array', items: { type: 'integer' } },
+              cv_models: { type: 'array', items: { type: 'string' } },
+              unified_224: { type: 'boolean' },
+              convnext_final_size: { type: 'integer' },
+              norm_mode: { type: 'string', enum: ['pretrained', 'imagenet', 'cifar10'] },
+              no_fold_perturb: { type: 'boolean' },
+              confirm_final_test: { type: 'boolean' },
+              allow_rerun_stage5: { type: 'boolean' },
+              source: { type: 'string', enum: ['auto', 'oof50k', 'val5k', 'legacy'] },
               force_retrain: { type: 'boolean' },
               gpu_node: { type: 'string' },
               restart: { type: 'boolean' },
@@ -811,11 +900,14 @@
           },
           execute: async (input) => {
             const payload = {};
-            if (input.models !== undefined) payload.models = input.models;
-            if (input.force_retrain !== undefined) payload.force_retrain = input.force_retrain;
-            if (input.gpu_node !== undefined) payload.gpu_node = input.gpu_node;
-            if (input.restart !== undefined) payload.restart = input.restart;
-            if (input.force_restart !== undefined) payload.force_restart = input.force_restart;
+            const keys = [
+              'models', 'folds', 'cv_models', 'unified_224', 'convnext_final_size',
+              'norm_mode', 'no_fold_perturb', 'confirm_final_test', 'allow_rerun_stage5',
+              'source', 'force_retrain', 'gpu_node', 'restart', 'force_restart',
+            ];
+            keys.forEach((k) => {
+              if (input && input[k] !== undefined) payload[k] = input[k];
+            });
             return sendCommand(input.action, payload, 'webmcp');
           },
         },
@@ -891,6 +983,29 @@
     });
 
     // Operations Panel Actions
+    if ($('btn-run-stage') && $('select-v5-stage')) {
+      $('btn-run-stage').addEventListener('click', () => {
+        const stageAction = $('select-v5-stage').value || 'run_stage1';
+        const payload = {
+          models: selectedModels(),
+          force_retrain: $('chk-force-retrain').checked,
+          gpu_node: selectedGpuNode(),
+        };
+        if (stageAction === 'run_stage5') {
+          if (
+            !window.confirm(
+              'Stage 5（封印済み Test 10,000 枚の最終 1 回評価）を実行しますか？\n'
+              + '※v5_frozen_ensemble.json の確定後に 1 度だけ実行してください（ゼロテストリーク規定）。',
+            )
+          ) {
+            return;
+          }
+          payload.confirm_final_test = true;
+        }
+        sendCommand(stageAction, payload).catch((e) => showToast(e.message, 'err'));
+      });
+    }
+
     $('btn-start-phase2').addEventListener('click', () =>
       sendCommand('start_phase2', { models: selectedModels(), gpu_node: selectedGpuNode() }).catch((e) => showToast(e.message, 'err')));
 

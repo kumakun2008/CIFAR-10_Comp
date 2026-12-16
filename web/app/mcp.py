@@ -72,8 +72,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         'name': 'enqueue_training_command',
         'description': (
             'Queue a remote command for the GCP controller daemon to execute on gpu.aimpast.com. '
-            'Supports start_phase1, start_phase2, retrain_models, optimize_ensemble, '
-            'run_analysis, pull_artifacts, switch_node, self_update, and stop.'
+            'Supports run_stage0..run_stage5, start_phase1, start_phase2, retrain_models, '
+            'optimize_ensemble, run_analysis, pull_artifacts, switch_node, self_update, and stop.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -87,9 +87,45 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     'type': 'array',
                     'items': {
                         'type': 'string',
-                        'enum': ['dinov2', 'eva02', 'siglip2', 'convnext'],
+                        'enum': ['eva02', 'dinov3', 'dinov2', 'siglip2', 'convnext'],
                     },
-                    'description': 'Optional subset of models (used by start_phase1/start_phase2/retrain_models).',
+                    'description': 'Optional subset of models.',
+                },
+                'folds': {
+                    'type': 'array',
+                    'items': {'type': 'integer', 'minimum': 0, 'maximum': 4},
+                    'description': 'Optional fold indices for 5-Fold CV stages (default [0..4]).',
+                },
+                'cv_models': {
+                    'type': 'array',
+                    'items': {'type': 'string', 'enum': ['eva02', 'dinov3', 'dinov2', 'siglip2', 'convnext']},
+                    'description': 'Models trained via 5-Fold CV in Stage 4 (default eva02,dinov3).',
+                },
+                'unified_224': {
+                    'type': 'boolean',
+                    'description': 'Force 224px unified final/eval resolution (Stage 0 fallback).',
+                },
+                'convnext_final_size': {
+                    'type': 'integer',
+                    'enum': [224, 384],
+                    'description': 'ConvNeXt-L final resolution (224 or 384).',
+                },
+                'norm_mode': {
+                    'type': 'string',
+                    'enum': ['pretrained', 'imagenet', 'cifar10'],
+                    'description': 'Input normalization statistics mode.',
+                },
+                'no_fold_perturb': {
+                    'type': 'boolean',
+                    'description': 'Disable per-fold hyperparameter perturbations in 5-Fold CV.',
+                },
+                'confirm_final_test': {
+                    'type': 'boolean',
+                    'description': 'REQUIRED true to unlock one-shot Stage 5 sealed Test evaluation.',
+                },
+                'allow_rerun_stage5': {
+                    'type': 'boolean',
+                    'description': 'Allow overwriting an existing Stage 5 report.',
                 },
                 'force_retrain': {
                     'type': 'boolean',
@@ -99,13 +135,30 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     'type': 'string',
                     'description': 'Target GPU node (auto, gpu01, gpu02, gpu03, gpu05).',
                 },
+                'source': {
+                    'type': 'string',
+                    'enum': ['auto', 'oof50k', 'val5k', 'legacy'],
+                    'description': 'Logit cache source for optimize_ensemble (default auto).',
+                },
                 'min_weight': {
                     'type': 'number',
-                    'description': 'Minimum per-model weight for optimize_ensemble (default 0.05).',
+                    'description': 'Minimum per-model weight for optimize_ensemble (default 0.0).',
                 },
                 'max_weight': {
                     'type': 'number',
-                    'description': 'Maximum per-model weight for optimize_ensemble (default 0.55).',
+                    'description': 'Maximum per-model weight for optimize_ensemble (default 0.85).',
+                },
+                'min_temp': {
+                    'type': 'number',
+                    'description': 'Minimum temperature bound for optimize_ensemble (default 0.3).',
+                },
+                'max_temp': {
+                    'type': 'number',
+                    'description': 'Maximum temperature bound for optimize_ensemble (default 3.0).',
+                },
+                'reg_lambda': {
+                    'type': 'number',
+                    'description': 'Uniform weight L2 penalty for optimize_ensemble (default 1e-4).',
                 },
                 'restart': {
                     'type': 'boolean',
@@ -241,6 +294,9 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             'final_summary': bundle['final_summary'],
             'val_histories': bundle['val_histories'],
             'ensemble_opt_summary': bundle['ensemble_opt_summary'],
+            'v5_frozen_ensemble': bundle.get('v5_frozen_ensemble'),
+            'v5_stage5_report': bundle.get('v5_stage5_report'),
+            'stage_reports': bundle.get('stage_reports'),
             'plots': bundle['plots'],
         })
 
@@ -269,8 +325,18 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
         params: dict[str, Any] = {}
         if 'models' in args and args['models'] is not None:
             params['models'] = list(args['models'])
-        if 'force_retrain' in args and args['force_retrain'] is not None:
-            params['force_retrain'] = bool(args['force_retrain'])
+        if 'folds' in args and args['folds'] is not None:
+            params['folds'] = [int(f) for f in args['folds']]
+        if 'cv_models' in args and args['cv_models'] is not None:
+            params['cv_models'] = list(args['cv_models'])
+        for bkey in ('unified_224', 'no_fold_perturb', 'confirm_final_test', 'allow_rerun_stage5', 'force_retrain', 'restart', 'force_restart'):
+            if bkey in args and args[bkey] is not None:
+                params[bkey] = bool(args[bkey])
+        if 'convnext_final_size' in args and args['convnext_final_size'] is not None:
+            params['convnext_final_size'] = int(args['convnext_final_size'])
+        for skey in ('norm_mode', 'source'):
+            if skey in args and args[skey] is not None:
+                params[skey] = str(args[skey])
         if 'gpu_node' in args and args['gpu_node'] is not None:
             try:
                 params['gpu_node'] = normalize_gpu_node(args['gpu_node'])
@@ -294,10 +360,12 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             params['max_weight'] = max_w
         if 'min_weight' in params and 'max_weight' in params and params['min_weight'] > params['max_weight']:
             return _err_result('min_weight cannot exceed max_weight')
-        if 'restart' in args and args['restart'] is not None:
-            params['restart'] = bool(args['restart'])
-        if 'force_restart' in args and args['force_restart'] is not None:
-            params['force_restart'] = bool(args['force_restart'])
+        for fkey in ('min_temp', 'max_temp', 'reg_lambda'):
+            if fkey in args and args[fkey] is not None:
+                try:
+                    params[fkey] = float(args[fkey])
+                except (TypeError, ValueError) as exc:
+                    return _err_result(f'Invalid {fkey}: {exc}')
         try:
             cmd = store.enqueue_command(action=action, params=params, source='mcp')
         except ValueError as exc:

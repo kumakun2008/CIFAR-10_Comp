@@ -181,6 +181,9 @@ def api_metrics(store: ArtifactStore = Depends(get_store)) -> dict[str, Any]:
         'final_summary': bundle['final_summary'],
         'val_histories': bundle['val_histories'],
         'ensemble_opt_summary': bundle['ensemble_opt_summary'],
+        'v5_frozen_ensemble': bundle.get('v5_frozen_ensemble'),
+        'v5_stage5_report': bundle.get('v5_stage5_report'),
+        'stage_reports': bundle.get('stage_reports'),
         'plots': bundle['plots'],
     }
 

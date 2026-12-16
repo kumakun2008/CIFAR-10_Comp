@@ -451,6 +451,7 @@ for mod, dist in (
     ('torch', 'torch'),
     ('torchvision', 'torchvision'),
     ('timm', 'timm'),
+    ('scipy', 'scipy'),
     ('sklearn', 'scikit-learn'),
     ('matplotlib', 'matplotlib'),
 ):
@@ -527,19 +528,45 @@ def start_remote_training(client: JupyterRemoteClient, args: argparse.Namespace)
         print(f"[Deploy OK] {dep['remote_script']} ({dep['size_bytes']} bytes)")
 
     extra_cli: list[str] = ['--no-tqdm']
-    if args.phase1_only:
+    if getattr(args, 'stage', ''):
+        extra_cli.extend(['--stage', str(args.stage)])
+    if getattr(args, 'phase1_only', False):
         extra_cli.append('--phase1-only')
-    if args.models and args.models != 'all':
-        extra_cli.extend(['--models', args.models])
-    if args.force_retrain:
+    if getattr(args, 'models', '') and args.models != 'all':
+        extra_cli.extend(['--models', str(args.models)])
+    if getattr(args, 'cv_models', ''):
+        extra_cli.extend(['--cv-models', str(args.cv_models)])
+    if getattr(args, 'folds', ''):
+        extra_cli.extend(['--folds', str(args.folds)])
+    if getattr(args, 'no_fold_perturb', False):
+        extra_cli.append('--no-fold-perturb')
+    if getattr(args, 'unified_224', False):
+        extra_cli.append('--unified-224')
+    if getattr(args, 'convnext_final_size', None) is not None:
+        extra_cli.extend(['--convnext-final-size', str(args.convnext_final_size)])
+    if getattr(args, 'norm_mode', ''):
+        extra_cli.extend(['--norm-mode', str(args.norm_mode)])
+    if getattr(args, 'stage0_resolutions', ''):
+        extra_cli.extend(['--stage0-resolutions', str(args.stage0_resolutions)])
+    if getattr(args, 'effective_batch_size', None) is not None:
+        extra_cli.extend(['--effective-batch-size', str(args.effective_batch_size)])
+    if getattr(args, 'clean_tail_epochs', None) is not None and float(args.clean_tail_epochs) >= 0.0:
+        extra_cli.extend(['--clean-tail-epochs', str(args.clean_tail_epochs)])
+    if getattr(args, 'p_mix', None) is not None and float(args.p_mix) >= 0.0:
+        extra_cli.extend(['--p-mix', str(args.p_mix)])
+    if getattr(args, 'force_retrain', False):
         extra_cli.append('--force-retrain')
-    if args.data_dir:
-        extra_cli.extend(['--data-dir', args.data_dir])
-    if args.dry_run:
+    if getattr(args, 'confirm_final_test', False):
+        extra_cli.append('--confirm-final-test')
+    if getattr(args, 'allow_rerun_stage5', False):
+        extra_cli.append('--allow-rerun-stage5')
+    if getattr(args, 'data_dir', ''):
+        extra_cli.extend(['--data-dir', str(args.data_dir)])
+    if getattr(args, 'dry_run', False):
         extra_cli.append('--dry-run')
-    if args.remote_gcs_bucket:
-        extra_cli.extend(['--gcs-bucket', args.remote_gcs_bucket])
-        if args.gcs_sync_weights:
+    if getattr(args, 'remote_gcs_bucket', ''):
+        extra_cli.extend(['--gcs-bucket', str(args.remote_gcs_bucket)])
+        if getattr(args, 'gcs_sync_weights', False):
             extra_cli.append('--gcs-sync-weights')
 
     code = f"""
@@ -690,41 +717,67 @@ if os.path.isfile(summary_path):
         pass
 
 models_spec = [
-    ('DINOv2-L', 'dinov2_large_336'),
-    ('EVA-02-L', 'eva02_large_336'),
-    ('SigLIP2-SO400M', 'siglip2_so400m_336'),
-    ('ConvNeXt-L', 'convnext_large_336'),
+    ('EVA-02-L', 'eva02', 'eva02_large_336'),
+    ('DINOv3-L', 'dinov3', 'dinov3_large'),
+    ('DINOv2-L', 'dinov2', 'dinov2_large_336'),
+    ('SigLIP2-SO400M', 'siglip2', 'siglip2_so400m_336'),
+    ('ConvNeXt-L', 'convnext', 'convnext_large_336'),
 ]
 ckpt_status = []
-for name, prefix in models_spec:
+for name, v5_key, prefix in models_spec:
     p1 = '未着手'
+    v5_hist = os.path.join(ckpt_dir, f'v5_{{v5_key}}_history.json')
     val_hist = os.path.join(ckpt_dir, f'{{prefix}}_val_history.json')
+    v5_res = os.path.join(ckpt_dir, f'v5_{{v5_key}}_resume.pt')
     val_res = os.path.join(ckpt_dir, f'{{prefix}}_val_resume.pt')
+    v5_val_lg = os.path.join(ckpt_dir, f'v5_{{v5_key}}_val_logits.pt')
     val_eval = os.path.join(ckpt_dir, f'{{prefix}}_val_eval.pt')
-    if os.path.isfile(val_hist):
+    if os.path.isfile(v5_hist):
+        try:
+            with open(v5_hist, 'r', encoding='utf-8') as f:
+                m = json.load(f)
+            nll_v = m.get('best_valid_loss')
+            acc_v = m.get('best_valid_acc')
+            p1 = f"v5完了 (Val {{acc_v*100:.2f}}%, NLL {{nll_v:.4f}} @ Ep {{m.get('best_epoch')}})" if acc_v is not None else 'v5完了'
+        except Exception:
+            p1 = 'v5完了'
+    elif os.path.isfile(val_hist):
         try:
             with open(val_hist, 'r', encoding='utf-8') as f:
                 m = json.load(f)
             p1 = f"完了 (Best Val: {{m['best_valid_acc']*100:.2f}}% @ Ep {{m['best_epoch']}})"
         except Exception:
             p1 = '完了'
+    elif os.path.isfile(v5_res):
+        st = os.stat(v5_res)
+        p1 = f"v5学習中 ({{time.strftime('%H:%M:%S', time.localtime(st.st_mtime))}}, {{st.st_size/(1024**3):.1f}}GB)"
     elif os.path.isfile(val_res):
         st = os.stat(val_res)
         p1 = f"学習中 ({{time.strftime('%H:%M:%S', time.localtime(st.st_mtime))}}, {{st.st_size/(1024**3):.1f}}GB)"
-    if os.path.isfile(val_eval):
+    if os.path.isfile(v5_val_lg) or os.path.isfile(val_eval):
         p1 += ' + Val推論済'
 
     p2 = '未着手'
+    v5_oof = os.path.join(ckpt_dir, f'v5_{{v5_key}}_oof_5fold_logits.pt')
+    v5_folds_done = sum(1 for f_i in range(5) if os.path.isfile(os.path.join(ckpt_dir, f'v5_{{v5_key}}_fold{{f_i}}_best.pt')))
+    v5_full = os.path.join(ckpt_dir, f'v5_{{v5_key}}_full50k.pt')
+    v5_test_lg = os.path.join(ckpt_dir, f'v5_{{v5_key}}_test_logits.pt')
     full_pt = os.path.join(ckpt_dir, f'{{prefix}}_full.pt')
     full_res = os.path.join(ckpt_dir, f'{{prefix}}_resume.pt')
     test_eval = os.path.join(ckpt_dir, f'{{prefix}}_test_eval.pt')
     val_test_eval = os.path.join(ckpt_dir, f'valmodel_{{prefix}}_test_eval.pt')
-    if os.path.isfile(full_pt):
+    if os.path.isfile(v5_oof):
+        p2 = '5-Fold OOF完了'
+    elif v5_folds_done > 0:
+        p2 = f'5-Fold ({{v5_folds_done}}/5完了)'
+    elif os.path.isfile(v5_full):
+        p2 = f"v5-50k完了 ({{os.path.getsize(v5_full)/(1024**2):.0f}}MB)"
+    elif os.path.isfile(full_pt):
         p2 = f"完了 ({{os.path.getsize(full_pt)/(1024**2):.0f}}MB)"
     elif os.path.isfile(full_res):
         st = os.stat(full_res)
         p2 = f"学習中 ({{time.strftime('%H:%M:%S', time.localtime(st.st_mtime))}}, {{st.st_size/(1024**3):.1f}}GB)"
-    if os.path.isfile(test_eval) or os.path.isfile(val_test_eval):
+    if os.path.isfile(v5_test_lg) or os.path.isfile(test_eval) or os.path.isfile(val_test_eval):
         p2 += ' + Test推論済'
     ckpt_status.append({{'name': name, 'phase1': p1, 'phase2': p2}})
 
@@ -847,11 +900,16 @@ def add_if_exists(abs_path, rel_path):
 add_if_exists(os.path.join(cloud_dir, 'train.log'), 'train.log')
 add_if_exists(os.path.join(ckpt_dir, 'train_status.json'), 'train_status.json')
 add_if_exists(os.path.join(ckpt_dir, 'final_summary.json'), 'final_summary.json')
+add_if_exists(os.path.join(ckpt_dir, 'ensemble_opt_summary.json'), 'ensemble_opt_summary.json')
+add_if_exists(os.path.join(ckpt_dir, 'v5_frozen_ensemble.json'), 'v5_frozen_ensemble.json')
+add_if_exists(os.path.join(ckpt_dir, 'v5_stage5_test_report.json'), 'v5_stage5_test_report.json')
+for _st_fn in ('stage0_report.json', 'stage1_report.json', 'stage2_report.json', 'stage3_report.json'):
+    add_if_exists(os.path.join(ckpt_dir, _st_fn), _st_fn)
 
 if os.path.isdir(ckpt_dir):
     for fn in sorted(os.listdir(ckpt_dir)):
         full = os.path.join(ckpt_dir, fn)
-        if fn.endswith('_val_history.json'):
+        if fn.endswith('_val_history.json') or (fn.startswith('v5_') and fn.endswith('_history.json')):
             add_if_exists(full, f'metrics/{{fn}}')
         elif include_weights and fn.endswith('.pt') and ('resume' not in fn):
             add_if_exists(full, f'weights/{{fn}}')
@@ -1135,9 +1193,22 @@ def build_parser() -> argparse.ArgumentParser:
     def add_train_flags(sp: argparse.ArgumentParser) -> None:
         sp.add_argument('--script', default=str(DEFAULT_SCRIPT_PATH), help='Path to local train_cifar10_998.py')
         sp.add_argument('--no-deploy', action='store_true', help='Skip uploading train_cifar10_998.py before start')
-        sp.add_argument('--phase1-only', action='store_true', help='Run Phase 1 (45k) only (~5.5-6.5h on RTX 3090)')
-        sp.add_argument('--models', default='all', help='Model subset: all or comma-separated dinov2,eva02,siglip2,convnext')
+        sp.add_argument('--stage', default='', choices=['', '0', '1', '2', '3', '4', '5'], help='v5 pipeline stage (0..5)')
+        sp.add_argument('--phase1-only', action='store_true', help='Legacy compat flag')
+        sp.add_argument('--models', default='all', help='Model subset: all or comma-separated eva02,dinov3,dinov2,siglip2,convnext')
+        sp.add_argument('--cv-models', default='', help='5-Fold CV models in Stage 4 (e.g. eva02,dinov3 or all or none)')
+        sp.add_argument('--folds', default='', help='Comma-separated fold indices (e.g. 0,1,2,3,4)')
+        sp.add_argument('--no-fold-perturb', action='store_true', help='Disable per-fold hyperparam perturbations')
+        sp.add_argument('--unified-224', action='store_true', help='Force 224px unified final/eval resolution')
+        sp.add_argument('--convnext-final-size', type=int, default=None, choices=[224, 384], help='ConvNeXt final resolution')
+        sp.add_argument('--norm-mode', default='', choices=['', 'pretrained', 'imagenet', 'cifar10'], help='Input normalization mode')
+        sp.add_argument('--stage0-resolutions', default='', help='Comma-separated Stage 0 resolutions (default 224,336)')
+        sp.add_argument('--effective-batch-size', type=int, default=None, help='Effective batch size (default 64)')
+        sp.add_argument('--clean-tail-epochs', type=float, default=None, help='Clean-Tail 224px epoch count override')
+        sp.add_argument('--p-mix', type=float, default=None, help='Mixup/CutMix probability override')
         sp.add_argument('--force-retrain', action='store_true', help='Ignore saved checkpoints and train from scratch')
+        sp.add_argument('--confirm-final-test', action='store_true', help='Confirm one-shot Stage 5 sealed Test evaluation')
+        sp.add_argument('--allow-rerun-stage5', action='store_true', help='Allow rerunning Stage 5 Test evaluation')
         sp.add_argument('--data-dir', default='', help='Optional CIFAR-10 path on remote GPU server')
         sp.add_argument('--dry-run', action='store_true', help='Verify remote config without training')
         sp.add_argument('--remote-gcs-bucket', default='', help='Optional GCS URI synced directly from GPU server')

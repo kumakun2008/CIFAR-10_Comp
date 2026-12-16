@@ -17,6 +17,12 @@ import urllib.request
 from typing import Any
 
 ALLOWED_ACTIONS = frozenset({
+    'run_stage0',
+    'run_stage1',
+    'run_stage2',
+    'run_stage3',
+    'run_stage4',
+    'run_stage5',
     'start_phase2',
     'optimize_ensemble',
     'retrain_models',
@@ -26,14 +32,21 @@ ALLOWED_ACTIONS = frozenset({
 })
 
 MODEL_KEY_MAP = {
+    'DINOv3-L': 'dinov3',
+    'dinov3_large': 'dinov3',
+    'v5_dinov3': 'dinov3',
     'DINOv2-L': 'dinov2',
     'dinov2_large_336': 'dinov2',
+    'v5_dinov2': 'dinov2',
     'EVA-02-L': 'eva02',
     'eva02_large_336': 'eva02',
+    'v5_eva02': 'eva02',
     'SigLIP2-SO400M': 'siglip2',
     'siglip2_so400m_336': 'siglip2',
+    'v5_siglip2': 'siglip2',
     'ConvNeXt-L': 'convnext',
     'convnext_large_336': 'convnext',
+    'v5_convnext': 'convnext',
 }
 
 
@@ -42,13 +55,14 @@ def _best_entry(summary_map: dict[str, Any] | None) -> tuple[str | None, dict[st
         return None, None
     best_k = None
     best_v = None
-    best_score = (-1.0, float('-inf'))
+    best_score = (float('-inf'), -1.0)
     for k, v in summary_map.items():
         if not isinstance(v, dict) or 'acc' not in v:
             continue
-        acc = float(v.get('acc', 0.0))
-        nll = float(v.get('nll', 999.0))
-        score = (acc, -nll)
+        acc = float(v.get('acc') or 0.0)
+        nll = float(v.get('nll') if v.get('nll') is not None else 999.0)
+        # NLL-primary selection (Spec Section 2.6 & Section 5)
+        score = (-nll, acc)
         if score > best_score:
             best_score = score
             best_k = k
@@ -61,21 +75,29 @@ def _normalize_histories(raw_histories: dict[str, Any] | None) -> dict[str, dict
         return {}
     out: dict[str, dict[str, Any]] = {}
     name_aliases = {
+        'v5_dinov3': 'DINOv3-L',
+        'dinov3_large': 'DINOv3-L',
+        'dinov3': 'DINOv3-L',
+        'v5_dinov2': 'DINOv2-L',
         'dinov2_large_336': 'DINOv2-L',
         'dinov2': 'DINOv2-L',
+        'v5_eva02': 'EVA-02-L',
         'eva02_large_336': 'EVA-02-L',
         'eva02': 'EVA-02-L',
+        'v5_siglip2': 'SigLIP2-SO400M',
         'siglip2_so400m_336': 'SigLIP2-SO400M',
         'siglip2': 'SigLIP2-SO400M',
+        'v5_convnext': 'ConvNeXt-L',
         'convnext_large_336': 'ConvNeXt-L',
         'convnext': 'ConvNeXt-L',
     }
     for k, v in raw_histories.items():
         if not isinstance(v, dict):
             continue
-        clean = k.replace('_val_history.json', '').replace('_val_history', '')
+        clean = k.replace('_val_history.json', '').replace('_val_history', '').replace('_history.json', '').replace('_history', '')
         label = name_aliases.get(clean, clean)
-        out[label] = v
+        if label not in out or k.startswith('v5_'):
+            out[label] = v
     return out
 
 
@@ -86,22 +108,30 @@ def build_deterministic_analysis(metrics_bundle: dict[str, Any]) -> dict[str, An
     train_status = metrics_bundle.get('train_status') or (live_status.get('train_status') or {})
     final_summary = metrics_bundle.get('final_summary') or live_status.get('final_summary') or {}
     ensemble_opt = metrics_bundle.get('ensemble_opt_summary') or {}
+    v5_frozen = metrics_bundle.get('v5_frozen_ensemble') or {}
+    v5_stage5 = metrics_bundle.get('v5_stage5_report') or {}
     val_histories = _normalize_histories(metrics_bundle.get('val_histories'))
     log_tail = metrics_bundle.get('log_tail') or live_status.get('log_tail') or []
 
     val_ens = final_summary.get('val_ensemble') or {}
     test_ens = final_summary.get('test_ensemble') or {}
-    single_test = final_summary.get('single_model_test') or {}
+    single_test = final_summary.get('single_model_test') or v5_stage5.get('single_model_test') or {}
     per_class_errs = final_summary.get('per_class_val_errors') or {}
 
     best_val_key, best_val = _best_entry(val_ens)
+    if best_val is None and isinstance(ensemble_opt.get('best_oof_val_result'), dict):
+        best_val = ensemble_opt['best_oof_val_result']
+        best_val_key = best_val.get('method', 'Nested-CV OOF')
     best_test_key, best_test = _best_entry(test_ens)
+    if best_test is None and isinstance(v5_stage5.get('test_result'), dict):
+        best_test = v5_stage5['test_result']
+        best_test_key = best_test.get('method', 'Stage 5 Sealed Test')
 
     val_to_test_delta = None
-    if best_val and best_test:
+    if best_val and best_test and best_val.get('acc') is not None and best_test.get('acc') is not None:
         val_to_test_delta = round((float(best_test['acc']) - float(best_val['acc'])) * 100.0, 4)
 
-    # Single-model ranking (from Test if available, else Val histories)
+    # Single-model ranking (NLL-primary from OOF/Val or Test if Stage 5 finished)
     model_comparison: list[dict[str, Any]] = []
     all_model_names = list(dict.fromkeys(list(single_test.keys()) + list(val_histories.keys())))
     for mname in all_model_names:
@@ -134,8 +164,8 @@ def build_deterministic_analysis(metrics_bundle: dict[str, Any]) -> dict[str, An
 
     model_comparison.sort(
         key=lambda x: (
-            float(x['test_8v_acc'] or x['val_best_acc'] or 0.0),
-            -float(x['test_8v_nll'] or x['val_best_loss'] or 999.0),
+            -float(x['test_2v_nll'] or x['test_8v_nll'] or x['val_best_loss'] or 999.0),
+            float(x['test_2v_acc'] or x['test_8v_acc'] or x['val_best_acc'] or 0.0),
         ),
         reverse=True,
     )
@@ -152,7 +182,7 @@ def build_deterministic_analysis(metrics_bundle: dict[str, Any]) -> dict[str, An
             'share_of_errors_pct': share_pct,
         })
 
-    # Determine status & next action deterministically
+    # Determine status & next action deterministically (Zero Test Leakage)
     is_running = bool(live_status.get('running'))
     t_state = train_status.get('state', 'unknown')
     ckpts = live_status.get('checkpoints') or []
@@ -166,79 +196,76 @@ def build_deterministic_analysis(metrics_bundle: dict[str, Any]) -> dict[str, An
     action_reason = ''
     next_experiments: list[dict[str, Any]] = []
 
-    if not final_summary:
-        if is_running or t_state in ('running', 'initializing') or has_any_ckpt:
-            recommended_action = 'wait'
-            cur_model = train_status.get('current_model') or '-'
-            cur_ep = train_status.get('current_epoch') or 0
-            tot_ep = train_status.get('total_epochs') or 7
-            action_reason = (
-                f'現在学習または検証が進行中（または再開可能チェックポイントあり）です '
-                f'(state={t_state}, phase={train_status.get("phase", "-")}, model={cur_model} {cur_ep}/{tot_ep})。'
-                f'完了後に自動で結果が確定します。'
-            )
+    if is_running or t_state in ('running', 'initializing'):
+        recommended_action = 'wait'
+        cur_model = train_status.get('current_model') or '-'
+        cur_ep = train_status.get('current_epoch') or 0
+        tot_ep = train_status.get('total_epochs') or 10
+        action_reason = (
+            f'現在学習または検証が進行中です '
+            f'(state={t_state}, phase={train_status.get("phase", "-")}, model={cur_model} {cur_ep}/{tot_ep})。'
+        )
+        next_experiments.append({
+            'action': 'wait',
+            'title': '現行ジョブ完了待機',
+            'expected_gain': '実行中ステージの完了後に NLL/OOF ゲートを自動判定',
+            'rationale': action_reason,
+        })
+    elif v5_frozen and not (best_test or v5_stage5):
+        recommended_action = 'run_stage5'
+        recommended_params = {'confirm_final_test': True}
+        action_reason = (
+            'Stage 4 で融合重み・温度（v5_frozen_ensemble.json）が凍結済みです。'
+            'Stage 5（--confirm-final-test）を 1 回のみ実行して最終 Test 精度を確定できます。'
+        )
+        next_experiments.append({
+            'action': 'run_stage5',
+            'title': 'Stage 5 封印済み Test セット 1 回評価',
+            'expected_gain': '目標 Test Accuracy > 99.80%（誤分類 ≤ 20 枚）の最終確認',
+            'rationale': action_reason,
+        })
+    elif not final_summary and not ensemble_opt:
+        if has_any_ckpt:
+            recommended_action = 'optimize_ensemble'
+            action_reason = '学習済みチェックポイント/履歴が存在します。まず Val/OOF ベースの Nested CV 重み最適化を実行してください。'
             next_experiments.append({
-                'action': 'wait',
-                'title': '現行ジョブ完了待機',
-                'expected_gain': 'Phase 1 完了後に 4 モデルアンサンブル Val/Test 評価を取得',
+                'action': 'optimize_ensemble',
+                'title': 'Val/OOF Nested CV アンサンブル最適化',
+                'expected_gain': 'テストリーク 0 で NLL 最小化の温度・重みを決定',
                 'rationale': action_reason,
             })
         else:
-            recommended_action = 'start_phase1'
-            action_reason = 'まだ完了済み学習結果（final_summary.json）および進行中チェックポイントがありません。まず Phase 1（45k/5k 検証）を起動してください。'
+            recommended_action = 'run_stage1'
+            action_reason = 'まだ v5 学習履歴がありません。まず Stage 0（解像度整合検証）または Stage 1（新レシピ検証）を起動してください。'
             next_experiments.append({
-                'action': 'start_phase1',
-                'title': 'Phase 1 (45k/5k) 学習開始',
-                'expected_gain': 'リークなし 4 モデルベースライン（99.6〜99.8% 帯）を構築',
+                'action': 'run_stage1',
+                'title': 'Stage 1 新レシピ検証 (EVA-02-L / ConvNeXt-L)',
+                'expected_gain': '32px 空間増強 + Clean-Tail + Warmup EMA の単体ベースライン更新',
                 'rationale': action_reason,
             })
-    elif final_summary.get('run_phase2_full_train') is False:
+    elif final_summary.get('run_phase2_full_train') is False and not v5_frozen:
         recommended_action = 'start_phase2'
         action_reason = (
-            '現在は Phase 1（45,000 枚学習）モデルで最終評価されています。Phase 1 のチェックポイントと評価キャッシュは自動スキップされるため、'
-            '全 50,000 枚を使う Phase 2 再学習を追加実行すると学習データ約 +11% 増により +0.05〜+0.15% の精度向上が期待できます。'
+            'Phase 1（45,000 枚）のみ完了しています。5-Fold OOF / 50,000 枚全量学習へ進むことで精度向上が期待できます。'
         )
         next_experiments.append({
             'action': 'start_phase2',
-            'title': 'Phase 2 全量 50,000 枚ファインチューニング追加実行',
-            'expected_gain': '+0.05% 〜 +0.15% Test Acc（全 50k データ活用）',
+            'title': 'Stage 4 50,000 枚 OOF/全量学習 & 凍結',
+            'expected_gain': '全 50k データ活用 + Nested-CV 温度・重み確定',
             'rationale': action_reason,
-        })
-        next_experiments.append({
-            'action': 'optimize_ensemble',
-            'title': 'Val-Only アンサンブル重み＆温度スケーリング最適化',
-            'expected_gain': 'NLL 低減 + 誤分類 1〜4 枚削減（テストリーク 0）',
-            'rationale': '4 モデルのキャリブレーション差と得意クラス差を 5,000 枚 Val のみで最適重み付けします。',
         })
     elif not ensemble_opt:
         recommended_action = 'optimize_ensemble'
-        action_reason = (
-            'Phase 2（50,000 枚）までの学習が完了していますが、検証データ（5,000 枚）に基づくリークなし重み・温度スケーリング最適化が未実行です。'
-            '学習なし・数秒〜数十秒の推論キャッシュ計算のみで NLL 改善と誤分類削減を狙えます。'
-        )
+        action_reason = 'Nested 5-Fold CV による単体温度校正＆重み最適化が未実行です（テストリーク 0）。'
         next_experiments.append({
             'action': 'optimize_ensemble',
-            'title': 'Val-Only アンサンブル重み＆温度最適化（optimize_ensemble.py）',
-            'expected_gain': 'Test NLL 改善 & 誤分類数削減（再学習コスト 0）',
+            'title': 'Val/OOF アンサンブル重み＆温度最適化（optimize_ensemble.py）',
+            'expected_gain': 'OOF/Val NLL 改善 & 重み 0 自動除外',
             'rationale': action_reason,
         })
     else:
         recommended_action = 'done'
-        action_reason = 'Phase 1・Phase 2・Val-Only アンサンブル最適化まで全工程が完了しています。'
-        # Check if any model significantly trails in test accuracy
-        if len(model_comparison) >= 2:
-            top_acc = float(model_comparison[0].get('test_8v_acc') or 0.0)
-            weak_models = [
-                m for m in model_comparison
-                if m.get('test_8v_acc') is not None and (top_acc - float(m['test_8v_acc'])) >= 0.005
-            ]
-            if weak_models:
-                next_experiments.append({
-                    'action': 'retrain_models',
-                    'title': f"下位モデル ({', '.join(m['model'] for m in weak_models)}) の個別確認・再学習",
-                    'expected_gain': '弱点モデルの底上げによるアンサンブル多様性改善',
-                    'rationale': 'トップモデルとの差が 0.5% 以上開いているモデルが存在します。',
-                })
+        action_reason = '評価・最適化・最終テスト工程が完了しています。'
 
     # Headline text
     if best_test:
@@ -247,13 +274,20 @@ def build_deterministic_analysis(metrics_bundle: dict[str, Any]) -> dict[str, An
             f"({best_test.get('correct')}/{best_test.get('total')}, 誤分類 {best_test.get('errors')} 枚, NLL={best_test['nll']:.4f}) "
             f"[{best_test_key}]"
         )
+    elif ensemble_opt and isinstance(ensemble_opt.get('best_oof_val_result'), dict):
+        ov = ensemble_opt['best_oof_val_result']
+        headline = (
+            f"Test 封印中 | OOF/Val NLL {ov.get('nll', 0):.4f} · Acc {ov.get('acc', 0)*100:.2f}% "
+            f"(err={ov.get('errors')}/{ov.get('total')})"
+        )
     elif model_comparison:
         top_m = model_comparison[0]
         va = top_m.get('val_best_acc')
+        vn = top_m.get('val_best_loss')
         headline = (
-            f"学習進行中 / Val 暫定トップ: {top_m['model']} "
-            f"({va*100:.2f}% @ Ep {top_m.get('val_best_epoch')})"
-            if va is not None else '学習データ収集中'
+            f"Val 暫定トップ: {top_m['model']} "
+            f"(NLL {vn:.4f}, {va*100:.2f}% @ Ep {top_m.get('val_best_epoch')})"
+            if va is not None and vn is not None else '学習データ収集中'
         )
     else:
         headline = f'ステータス: {t_state} (phase={train_status.get("phase", "-")})'

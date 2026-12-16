@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """
-Leak-Free Validation-Only Ensemble Weight & Temperature Optimizer
+Leak-Free Nested 5-Fold CV Ensemble Temperature & Weight Optimizer (v5 Spec Section 4.6)
 
-Strictly fits per-model temperature scaling (T in [0.5, 2.0]) and convex ensemble
-weights (w >= 0, sum(w) = 1) using ONLY the 5,000-image validation split (`*_val_eval.pt`),
-then evaluates the Validation-selected parameters ONCE on the 10,000-image test split
-(`*_test_eval.pt` or `valmodel_*_test_eval.pt`).
-
-Saves `ensemble_opt_summary.json` into `--ckpt-dir` (and optionally uploads to GCS).
+Implements:
+- Per-model temperature calibration (T_m in [0.3, 3.0]) via L-BFGS-B minimizing NLL
+  (with pure-Python golden-section fallback when numpy/scipy are absent).
+- Constrained ensemble fusion weight optimization (w_m in [0.0, 0.85], sum(w)=1.0,
+  L2 regularization 1e-4 toward uniform) via SLSQP inside Nested 5-Fold Stratified CV
+  (StratifiedKFold(n_splits=5, shuffle=True, random_state=42)).
+- NLL as primary evaluation & selection metric, error count as secondary metric.
+- Supports 50,000-sample 5-Fold OOF raw logits, 5,000-sample Val raw logits (and leak-free
+  mixed 50k OOF + 5k Val alignment), per-model TTA selection (ViT 2-View vs ConvNeXt 1v/2v),
+  auto-pruning of weight-0 models, error Jaccard overlap, and exact two-sided McNemar test.
+- Zero Test Leakage: Test caches are NEVER read or evaluated unless --eval-test is explicitly
+  passed. Outputs `ensemble_opt_summary.json` and `v5_frozen_ensemble.json`.
 """
 
 from __future__ import annotations
@@ -23,34 +29,83 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # type: ignore
+
+try:
+    from scipy.optimize import minimize as scipy_minimize  # type: ignore
+    from scipy.special import log_softmax as scipy_log_softmax  # type: ignore
+except ImportError:
+    scipy_minimize = None  # type: ignore
+    scipy_log_softmax = None  # type: ignore
+
+try:
+    from sklearn.model_selection import StratifiedKFold  # type: ignore
+except ImportError:
+    StratifiedKFold = None  # type: ignore
+
 SEED = 1234
 VALID_RATIO = 0.9
+CV_SEED = 42
 
-DEFAULT_MIN_WEIGHT = 0.05
-DEFAULT_MAX_WEIGHT = 0.55
-DEFAULT_MIN_TEMP = 0.75
-DEFAULT_MAX_TEMP = 2.00
+DEFAULT_MIN_WEIGHT = 0.0
+DEFAULT_MAX_WEIGHT = 0.85
+DEFAULT_MIN_TEMP = 0.3
+DEFAULT_MAX_TEMP = 3.0
+DEFAULT_REG_LAMBDA = 1e-4
 DEFAULT_CV_FOLDS = 5
-DEFAULT_REG_GRID = (0.005, 0.02, 0.05, 0.15, 0.40)
 
 MODEL_CATALOG = [
     {
-        'key': 'dinov2',
-        'short_name': 'DINOv2-L',
-        'val_eval_cache': 'dinov2_large_336_val_eval.pt',
-        'test_eval_cache': 'dinov2_large_336_test_eval.pt',
-        'val_test_eval_cache': 'valmodel_dinov2_large_336_test_eval.pt',
-    },
-    {
         'key': 'eva02',
         'short_name': 'EVA-02-L',
+        'is_vit': True,
+        'v5_oof_cache': 'v5_eva02_oof_5fold_logits.pt',
+        'v5_val_cache': 'v5_eva02_val_logits.pt',
+        'v5_test_cache': 'v5_eva02_test_logits.pt',
+        'v5_full_ckpt': 'v5_eva02_full50k.pt',
+        'v5_val_ckpt': 'v5_eva02_best.pt',
         'val_eval_cache': 'eva02_large_336_val_eval.pt',
         'test_eval_cache': 'eva02_large_336_test_eval.pt',
         'val_test_eval_cache': 'valmodel_eva02_large_336_test_eval.pt',
     },
     {
+        'key': 'dinov3',
+        'short_name': 'DINOv3-L',
+        'is_vit': True,
+        'v5_oof_cache': 'v5_dinov3_oof_5fold_logits.pt',
+        'v5_val_cache': 'v5_dinov3_val_logits.pt',
+        'v5_test_cache': 'v5_dinov3_test_logits.pt',
+        'v5_full_ckpt': 'v5_dinov3_full50k.pt',
+        'v5_val_ckpt': 'v5_dinov3_best.pt',
+        'val_eval_cache': 'dinov3_large_val_eval.pt',
+        'test_eval_cache': 'dinov3_large_test_eval.pt',
+        'val_test_eval_cache': 'valmodel_dinov3_large_test_eval.pt',
+    },
+    {
+        'key': 'dinov2',
+        'short_name': 'DINOv2-L',
+        'is_vit': True,
+        'v5_oof_cache': 'v5_dinov2_oof_5fold_logits.pt',
+        'v5_val_cache': 'v5_dinov2_val_logits.pt',
+        'v5_test_cache': 'v5_dinov2_test_logits.pt',
+        'v5_full_ckpt': 'v5_dinov2_full50k.pt',
+        'v5_val_ckpt': 'v5_dinov2_best.pt',
+        'val_eval_cache': 'dinov2_large_336_val_eval.pt',
+        'test_eval_cache': 'dinov2_large_336_test_eval.pt',
+        'val_test_eval_cache': 'valmodel_dinov2_large_336_test_eval.pt',
+    },
+    {
         'key': 'siglip2',
         'short_name': 'SigLIP2-SO400M',
+        'is_vit': True,
+        'v5_oof_cache': 'v5_siglip2_oof_5fold_logits.pt',
+        'v5_val_cache': 'v5_siglip2_val_logits.pt',
+        'v5_test_cache': 'v5_siglip2_test_logits.pt',
+        'v5_full_ckpt': 'v5_siglip2_full50k.pt',
+        'v5_val_ckpt': 'v5_siglip2_best.pt',
         'val_eval_cache': 'siglip2_so400m_336_val_eval.pt',
         'test_eval_cache': 'siglip2_so400m_336_test_eval.pt',
         'val_test_eval_cache': 'valmodel_siglip2_so400m_336_test_eval.pt',
@@ -58,15 +113,23 @@ MODEL_CATALOG = [
     {
         'key': 'convnext',
         'short_name': 'ConvNeXt-L',
+        'is_vit': False,
+        'v5_oof_cache': 'v5_convnext_oof_5fold_logits.pt',
+        'v5_val_cache': 'v5_convnext_val_logits.pt',
+        'v5_test_cache': 'v5_convnext_test_logits.pt',
+        'v5_full_ckpt': 'v5_convnext_full50k.pt',
+        'v5_val_ckpt': 'v5_convnext_best.pt',
         'val_eval_cache': 'convnext_large_336_val_eval.pt',
         'test_eval_cache': 'convnext_large_336_test_eval.pt',
         'val_test_eval_cache': 'valmodel_convnext_large_336_test_eval.pt',
     },
 ]
 
+_BY_KEY = {m['key']: m for m in MODEL_CATALOG}
+
 
 # ==============================================================================
-# Shared Regularization, Stratified CV & Scoring Helpers
+# Shared Helpers & NLL-Primary Scoring
 # ==============================================================================
 
 def _resolve_weight_bounds(m_count: int, min_weight: float, max_weight: float) -> tuple[float, float]:
@@ -79,11 +142,48 @@ def _resolve_weight_bounds(m_count: int, min_weight: float, max_weight: float) -
     return eff_min, eff_max
 
 
-def _make_stratified_folds(targets: list[int], n_folds: int = DEFAULT_CV_FOLDS, seed: int = SEED) -> list[list[int]]:
+def _weight_l2_penalty(weights: list[float]) -> float:
+    if not weights:
+        return 0.0
+    u = 1.0 / len(weights)
+    return sum((float(w) - u) ** 2 for w in weights)
+
+
+def _select_score_key(
+    oof_nll: float,
+    oof_errors: int,
+    weights: list[float] | None = None,
+    val_nll: float | None = None,
+    val_errors: int | None = None,
+) -> tuple[float, int, float, float, int]:
+    """NLL-primary selection key (Section 2.6 & Section 5): OOF NLL -> OOF errors -> L2 reg."""
+    return (
+        round(float(oof_nll), 8),
+        int(oof_errors),
+        round(_weight_l2_penalty(weights or []), 8),
+        round(float(val_nll if val_nll is not None else oof_nll), 8),
+        int(val_errors if val_errors is not None else oof_errors),
+    )
+
+
+def _make_stratified_splits(targets: list[int], n_splits: int = DEFAULT_CV_FOLDS, seed: int = CV_SEED) -> list[tuple[list[int], list[int]]]:
     n = len(targets)
-    if n < 4:
-        return [list(range(n))]
-    k = max(2, min(int(n_folds), n // 2))
+    if n < 2:
+        return [([], list(range(n)))]
+    if StratifiedKFold is not None and np is not None:
+        counts: dict[int, int] = {}
+        for y in targets:
+            counts[int(y)] = counts.get(int(y), 0) + 1
+        min_cls = min(counts.values()) if counts else 0
+        eff_k = max(2, min(int(n_splits), min_cls)) if min_cls >= 2 else 0
+        if eff_k >= 2:
+            skf = StratifiedKFold(n_splits=eff_k, shuffle=True, random_state=seed)
+            y_arr = np.asarray(targets, dtype=np.int64)
+            return [(tr.tolist(), va.tolist()) for tr, va in skf.split(np.zeros(n), y_arr)]
+
+    k = max(2, min(int(n_splits), n // 2)) if n >= 4 else 1
+    if k < 2:
+        return [(list(range(n)), list(range(n)))]
     by_cls: dict[int, list[int]] = {}
     for idx, y in enumerate(targets):
         by_cls.setdefault(int(y), []).append(idx)
@@ -96,151 +196,174 @@ def _make_stratified_folds(targets: list[int], n_folds: int = DEFAULT_CV_FOLDS, 
         for idx in idxs:
             folds[cursor % k].append(idx)
             cursor += 1
-    return [sorted(f) for f in folds if f]
+    splits: list[tuple[list[int], list[int]]] = []
+    for f in folds:
+        if not f:
+            continue
+        va = sorted(f)
+        va_set = set(va)
+        tr = [i for i in range(n) if i not in va_set]
+        splits.append((tr, va))
+    return splits
 
 
-def _weight_l2_penalty(weights: list[float]) -> float:
-    if not weights:
-        return 0.0
-    u = 1.0 / len(weights)
-    return sum((float(w) - u) ** 2 for w in weights)
+def _to_2d_float_lists(mat: Any) -> list[list[float]]:
+    if hasattr(mat, 'detach'):
+        mat = mat.detach().cpu().float().tolist()
+    elif np is not None and isinstance(mat, np.ndarray):
+        mat = mat.astype(np.float64).tolist()
+    return [[float(v) for v in row] for row in mat]
 
 
-def _select_score_key(
-    oof_acc: float,
-    oof_nll: float,
-    val_acc: float,
-    val_nll: float,
-    weights: list[float],
-) -> tuple[float, float, float, float, float]:
-    return (
-        -round(float(oof_acc), 8),
-        round(float(oof_nll), 8),
-        -round(float(val_acc), 8),
-        round(float(val_nll), 8),
-        round(_weight_l2_penalty(weights), 8),
-    )
+def _to_int_list(y: Any) -> list[int]:
+    if hasattr(y, 'detach'):
+        return [int(v) for v in y.detach().cpu().tolist()]
+    if np is not None and isinstance(y, np.ndarray):
+        return [int(v) for v in y.tolist()]
+    return [int(v) for v in y]
 
 
 # ==============================================================================
-# Pure-Python Reference Implementation (Testable without torch/numpy)
+# Pure-Python Logit & Probability Math (Exact Reference / Fallback)
 # ==============================================================================
 
-def _apply_temp_row(probs: list[float], temp: float) -> list[float]:
-    inv_t = 1.0 / max(1e-6, temp)
-    scaled = [max(p, 1e-12) ** inv_t for p in probs]
-    s = sum(scaled)
-    if s <= 0:
-        n = len(probs)
-        return [1.0 / n] * n
-    return [v / s for v in scaled]
+def _log_softmax_row_py(row: list[float]) -> list[float]:
+    m = max(row)
+    exps = [math.exp(v - m) for v in row]
+    lse = m + math.log(sum(exps))
+    return [v - lse for v in row]
 
 
-def _eval_probs_metrics_py(probs_mat: list[list[float]], targets: list[int]) -> tuple[float, float, int]:
+def _log_softmax_mat_py(logits: list[list[float]], temp: float = 1.0) -> list[list[float]]:
+    inv_t = 1.0 / max(1e-8, float(temp))
+    out: list[list[float]] = []
+    for row in logits:
+        scaled = [v * inv_t for v in row]
+        out.append(_log_softmax_row_py(scaled))
+    return out
+
+
+def _eval_logprobs_metrics_py(log_probs: list[list[float]], targets: list[int]) -> tuple[float, float, int, list[int]]:
     n = len(targets)
     nll_sum = 0.0
     correct = 0
-    for row, y in zip(probs_mat, targets):
-        p_y = max(row[y], 1e-12)
-        nll_sum -= math.log(p_y)
+    preds: list[int] = []
+    for row, y in zip(log_probs, targets):
+        nll_sum -= row[y]
         best_c = max(range(len(row)), key=lambda c: row[c])
+        preds.append(best_c)
         if best_c == y:
             correct += 1
-    return nll_sum / max(1, n), correct / max(1, n), n - correct
+    return nll_sum / max(1, n), correct / max(1, n), n - correct, preds
 
 
-def _combine_probs_py(
-    probs_list: list[list[list[float]]],
+def _combine_logprobs_py(
+    lp_list: list[list[list[float]]],
     weights: list[float],
-    mode: str = 'arith',
+    fusion: str = 'log_prob',
 ) -> list[list[float]]:
-    n_models = len(probs_list)
-    n_samples = len(probs_list[0])
-    n_classes = len(probs_list[0][0])
+    m_count = len(lp_list)
+    n_samples = len(lp_list[0])
+    n_classes = len(lp_list[0][0])
     w_sum = sum(weights) or 1.0
     wn = [w / w_sum for w in weights]
     out: list[list[float]] = []
 
-    if mode == 'arith':
+    if fusion == 'prob':
         for i in range(n_samples):
-            row = [0.0] * n_classes
-            for m in range(n_models):
+            probs = [0.0] * n_classes
+            for m in range(m_count):
                 wm = wn[m]
-                pm = probs_list[m][i]
+                if wm == 0.0:
+                    continue
+                row = lp_list[m][i]
                 for c in range(n_classes):
-                    row[c] += wm * pm[c]
-            out.append(row)
+                    probs[c] += wm * math.exp(row[c])
+            out.append([math.log(max(min(p, 1.0), 1e-12)) for p in probs])
         return out
 
-    # Log-Prob PoE
+    # Default: log_prob (PoE)
     for i in range(n_samples):
-        logits = [0.0] * n_classes
-        for m in range(n_models):
+        comb = [0.0] * n_classes
+        for m in range(m_count):
             wm = wn[m]
-            pm = probs_list[m][i]
+            if wm == 0.0:
+                continue
+            row = lp_list[m][i]
             for c in range(n_classes):
-                logits[c] += wm * math.log(max(pm[c], 1e-12))
-        m_max = max(logits)
-        exps = [math.exp(v - m_max) for v in logits]
-        s = sum(exps)
-        out.append([e / s for e in exps])
+                comb[c] += wm * row[c]
+        out.append(_log_softmax_row_py(comb))
     return out
 
 
-def _fit_temp_py(
-    probs_mat: list[list[float]],
+def _fit_temperature_py(
+    logits: list[list[float]],
     targets: list[int],
-    min_temp: float = DEFAULT_MIN_TEMP,
-    max_temp: float = DEFAULT_MAX_TEMP,
+    bounds: tuple[float, float] = (DEFAULT_MIN_TEMP, DEFAULT_MAX_TEMP),
 ) -> float:
-    lo = min(float(min_temp), float(max_temp))
-    hi = max(float(min_temp), float(max_temp))
-    best_t = min(max(1.0, lo), hi)
-    best_score = (float('inf'), 0.0)
-    steps = max(1, int(round((hi - lo) / 0.05)))
-    coarse_grid = [round(min(hi, lo + 0.05 * i), 4) for i in range(steps + 1)]
-    if hi not in coarse_grid:
-        coarse_grid.append(round(hi, 4))
-    if lo <= 1.0 <= hi and 1.0 not in coarse_grid:
-        coarse_grid.append(1.0)
+    lo = min(float(bounds[0]), float(bounds[1]))
+    hi = max(float(bounds[0]), float(bounds[1]))
 
-    for t in coarse_grid:
-        cand = [_apply_temp_row(r, t) for r in probs_mat]
-        nll, acc, _ = _eval_probs_metrics_py(cand, targets)
-        sc = (nll, -acc)
-        if sc < best_score:
-            best_score = sc
-            best_t = t
+    def _nll(t_val: float) -> float:
+        inv_t = 1.0 / max(1e-8, t_val)
+        s = 0.0
+        for row, y in zip(logits, targets):
+            scaled = [v * inv_t for v in row]
+            m = max(scaled)
+            lse = m + math.log(sum(math.exp(v - m) for v in scaled))
+            s -= (scaled[y] - lse)
+        return s / max(1, len(targets))
 
-    fine_grid = [round(max(lo, min(hi, best_t + 0.01 * d)), 4) for d in range(-4, 5)]
-    for t in fine_grid:
-        cand = [_apply_temp_row(r, t) for r in probs_mat]
-        nll, acc, _ = _eval_probs_metrics_py(cand, targets)
-        sc = (nll, -acc)
-        if sc < best_score:
-            best_score = sc
-            best_t = t
-    return round(float(best_t), 4)
+    n_grid = 40
+    step = (hi - lo) / n_grid if hi > lo else 0.0
+    cands = [lo + i * step for i in range(n_grid + 1)]
+    if lo <= 1.0 <= hi:
+        cands.append(1.0)
+    best_t = min(cands, key=_nll)
+
+    # Golden-section refinement in local bracket around coarse optimum
+    a = max(lo, best_t - max(2.0 * step, 0.15))
+    b = min(hi, best_t + max(2.0 * step, 0.15))
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c = b - phi * (b - a)
+    d = a + phi * (b - a)
+    fc, fd = _nll(c), _nll(d)
+    for _ in range(36):
+        if abs(b - a) < 1e-6:
+            break
+        if fc < fd:
+            b, d, fd = d, c, fc
+            c = b - phi * (b - a)
+            fc = _nll(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + phi * (b - a)
+            fd = _nll(d)
+    cand_final = [a, b, 0.5 * (a + b), lo, hi, best_t]
+    return float(min(cand_final, key=_nll))
 
 
 def _fit_weights_constrained_py(
-    probs_list: list[list[list[float]]],
+    lp_list: list[list[list[float]]],
     targets: list[int],
-    mode: str,
+    fusion: str,
     eff_min: float,
     eff_max: float,
     reg_lambda: float,
-) -> tuple[list[float], float, float, int]:
-    m_count = len(probs_list)
-    w = [1.0 / m_count] * m_count
-    init_probs = _combine_probs_py(probs_list, w, mode=mode)
-    best_nll, best_acc, best_err = _eval_probs_metrics_py(init_probs, targets)
-    best_obj = (best_nll + reg_lambda * _weight_l2_penalty(w), -best_acc)
-
+) -> list[float]:
+    m_count = len(lp_list)
     if m_count <= 1 or eff_max <= eff_min + 1e-9:
-        return w, best_nll, best_acc, best_err
+        return [1.0 / max(1, m_count)] * m_count
 
-    for step in (0.10, 0.05, 0.02, 0.01):
+    w = [1.0 / m_count] * m_count
+
+    def _obj(cand_w: list[float]) -> float:
+        comb_lp = _combine_logprobs_py(lp_list, cand_w, fusion=fusion)
+        nll, _, _, _ = _eval_logprobs_metrics_py(comb_lp, targets)
+        return nll + reg_lambda * _weight_l2_penalty(cand_w)
+
+    best_obj = _obj(w)
+    for step in (0.25, 0.10, 0.05, 0.02, 0.01, 0.002):
         improved = True
         while improved:
             improved = False
@@ -248,164 +371,499 @@ def _fit_weights_constrained_py(
                 for j in range(m_count):
                     if i == j:
                         continue
-                    if w[i] + step > eff_max + 1e-9 or w[j] - step < eff_min - 1e-9:
+                    max_delta = min(eff_max - w[i], w[j] - eff_min)
+                    if max_delta <= 1e-9:
                         continue
-                    cand_w = list(w)
-                    cand_w[i] = min(eff_max, round(cand_w[i] + step, 6))
-                    cand_w[j] = max(eff_min, round(cand_w[j] - step, 6))
-                    s = sum(cand_w)
-                    if s <= 0:
-                        continue
-                    cand_w = [cw / s for cw in cand_w]
-                    if any(cw < eff_min - 1e-9 or cw > eff_max + 1e-9 for cw in cand_w):
-                        continue
-                    c_probs = _combine_probs_py(probs_list, cand_w, mode=mode)
-                    c_nll, c_acc, c_err = _eval_probs_metrics_py(c_probs, targets)
-                    c_obj = (c_nll + reg_lambda * _weight_l2_penalty(cand_w), -c_acc)
-                    if c_obj[0] < best_obj[0] - 1e-9 or (abs(c_obj[0] - best_obj[0]) <= 1e-9 and c_obj[1] < best_obj[1]):
-                        w = cand_w
-                        best_nll, best_acc, best_err = c_nll, c_acc, c_err
-                        best_obj = c_obj
-                        improved = True
+                    deltas = [min(step, max_delta)]
+                    if max_delta > step + 1e-9:
+                        deltas.append(max_delta)
+                    for delta in deltas:
+                        cand_w = list(w)
+                        cand_w[i] = min(eff_max, cand_w[i] + delta)
+                        cand_w[j] = max(eff_min, cand_w[j] - delta)
+                        s = sum(cand_w)
+                        if s <= 0:
+                            continue
+                        cand_w = [cw / s for cw in cand_w]
+                        if any(cw < eff_min - 1e-7 or cw > eff_max + 1e-7 for cw in cand_w):
+                            continue
+                        cand_obj = _obj(cand_w)
+                        if cand_obj < best_obj - 1e-9:
+                            w = cand_w
+                            best_obj = cand_obj
+                            improved = True
+                            break
+    return w
 
-    return w, best_nll, best_acc, best_err
+
+# ==============================================================================
+# Spec Section 4.6 Core Functions (NumPy/SciPy Fast Path + Pure-Python Fallback)
+# ==============================================================================
+
+def fit_temperature(
+    logits: Any,
+    y: Any,
+    bounds: tuple[float, float] = (DEFAULT_MIN_TEMP, DEFAULT_MAX_TEMP),
+) -> float:
+    """
+    Fit scalar temperature T in `bounds` minimizing NLL on raw logits.
+    Implements Spec Section 4.6 `fit_temperature`.
+    """
+    if np is not None and scipy_minimize is not None and scipy_log_softmax is not None:
+        logits_np = (
+            logits.detach().cpu().float().numpy()
+            if hasattr(logits, 'detach')
+            else np.asarray(logits, dtype=np.float64)
+        )
+        y_np = (
+            y.detach().cpu().numpy().astype(np.int64)
+            if hasattr(y, 'detach')
+            else np.asarray(y, dtype=np.int64)
+        )
+        row_idx = np.arange(len(y_np))
+
+        def nll(t):
+            lp = scipy_log_softmax(logits_np / t[0], axis=-1)
+            return -float(np.mean(lp[row_idx, y_np]))
+
+        lo, hi = min(float(bounds[0]), float(bounds[1])), max(float(bounds[0]), float(bounds[1]))
+        x0 = min(max(1.0, lo), hi)
+        res = scipy_minimize(nll, x0=[x0], bounds=[(lo, hi)], method='L-BFGS-B')
+        return float(np.clip(res.x[0], lo, hi))
+
+    return _fit_temperature_py(_to_2d_float_lists(logits), _to_int_list(y), bounds=bounds)
+
+
+def evaluate_ensemble_nested_cv(
+    model_logits: dict[str, Any],
+    y: Any,
+    fusion: str = 'log_prob',
+    n_splits: int = DEFAULT_CV_FOLDS,
+    seed: int = CV_SEED,
+    temp_bounds: tuple[float, float] = (DEFAULT_MIN_TEMP, DEFAULT_MAX_TEMP),
+    weight_bounds: tuple[float, float] = (DEFAULT_MIN_WEIGHT, DEFAULT_MAX_WEIGHT),
+    reg_lambda: float = DEFAULT_REG_LAMBDA,
+    return_oof_preds: bool = False,
+) -> dict[str, Any]:
+    """
+    2-stage Nested Stratified K-Fold CV (Spec Section 4.6):
+    1) Inside each fold train split, fit per-model temperature T_m in temp_bounds.
+    2) Optimize convex weights w_m in weight_bounds (L2 reg toward uniform) minimizing NLL.
+    3) Score strictly out-of-fold predictions on validation fold.
+    """
+    if fusion not in ('log_prob', 'prob'):
+        raise ValueError(f'Unsupported fusion={fusion!r}; expected "log_prob" or "prob"')
+    names = list(model_logits.keys())
+    m_count = len(names)
+    if m_count == 0:
+        raise ValueError('model_logits must contain at least one model')
+
+    y_list = _to_int_list(y)
+    n_samples = len(y_list)
+    splits = _make_stratified_splits(y_list, n_splits=n_splits, seed=seed)
+    eff_min, eff_max = _resolve_weight_bounds(m_count, weight_bounds[0], weight_bounds[1])
+
+    use_scipy = (np is not None and scipy_minimize is not None and scipy_log_softmax is not None)
+    if use_scipy:
+        y_np = np.asarray(y_list, dtype=np.int64)
+        logits_np = {
+            n: (
+                model_logits[n].detach().cpu().float().numpy().astype(np.float64)
+                if hasattr(model_logits[n], 'detach')
+                else np.asarray(model_logits[n], dtype=np.float64)
+            )
+            for n in names
+        }
+        n_classes = int(logits_np[names[0]].shape[1])
+        oof_ens_lp = np.zeros((n_samples, n_classes), dtype=np.float64)
+        fold_weights: list[list[float]] = []
+        fold_temps: list[list[float]] = []
+
+        for tr_idx_list, va_idx_list in splits:
+            tr_idx = np.asarray(tr_idx_list, dtype=np.int64)
+            va_idx = np.asarray(va_idx_list, dtype=np.int64)
+            y_tr = y_np[tr_idx]
+            tr_rows = np.arange(len(tr_idx))
+
+            temps = [fit_temperature(logits_np[n][tr_idx], y_tr, bounds=temp_bounds) for n in names]
+            tr_lps = [scipy_log_softmax(logits_np[n][tr_idx] / t, axis=-1) for n, t in zip(names, temps)]
+            va_lps = [scipy_log_softmax(logits_np[n][va_idx] / t, axis=-1) for n, t in zip(names, temps)]
+            tr_probs = [np.exp(lp) for lp in tr_lps] if fusion == 'prob' else None
+
+            if m_count == 1:
+                w_opt = np.array([1.0], dtype=np.float64)
+            else:
+                def obj(w):
+                    w_norm = w / np.sum(w)
+                    if fusion == 'log_prob':
+                        comb = sum(wi * lp for wi, lp in zip(w_norm, tr_lps))
+                        comb_lp = scipy_log_softmax(comb, axis=-1)
+                    else:
+                        assert tr_probs is not None
+                        comb_p = sum(wi * p for wi, p in zip(w_norm, tr_probs))
+                        comb_lp = np.log(np.clip(comb_p, 1e-12, 1.0))
+                    nll = -float(np.mean(comb_lp[tr_rows, y_tr]))
+                    reg = float(reg_lambda) * float(np.sum((w_norm - 1.0 / m_count) ** 2))
+                    return nll + reg
+
+                res = scipy_minimize(
+                    obj,
+                    x0=np.ones(m_count, dtype=np.float64) / m_count,
+                    bounds=[(eff_min, eff_max)] * m_count,
+                    constraints={'type': 'eq', 'fun': lambda w: float(np.sum(w)) - 1.0},
+                    method='SLSQP',
+                    options={'maxiter': 200, 'ftol': 1e-9},
+                )
+                w_opt = np.clip(np.asarray(res.x, dtype=np.float64), eff_min, eff_max)
+                w_sum = float(np.sum(w_opt))
+                if not np.isfinite(w_sum) or w_sum <= 0:
+                    w_opt = np.ones(m_count, dtype=np.float64) / m_count
+                else:
+                    w_opt = w_opt / w_sum
+
+            fold_weights.append([float(v) for v in w_opt.tolist()])
+            fold_temps.append([float(t) for t in temps])
+
+            if fusion == 'log_prob':
+                comb_va = sum(wi * lp for wi, lp in zip(w_opt, va_lps))
+                oof_ens_lp[va_idx] = scipy_log_softmax(comb_va, axis=-1)
+            else:
+                comb_va_p = sum(wi * np.exp(lp) for wi, lp in zip(w_opt, va_lps))
+                oof_ens_lp[va_idx] = np.log(np.clip(comb_va_p, 1e-12, 1.0))
+
+        preds_np = oof_ens_lp.argmax(axis=-1)
+        oof_nll = float(-np.mean(oof_ens_lp[np.arange(n_samples), y_np]))
+        oof_acc = float(np.mean(preds_np == y_np))
+        oof_err = int(np.sum(preds_np != y_np))
+        mean_w = np.mean(np.asarray(fold_weights, dtype=np.float64), axis=0)
+        mean_w = mean_w / np.sum(mean_w)
+        mean_t = np.mean(np.asarray(fold_temps, dtype=np.float64), axis=0)
+        out: dict[str, Any] = {
+            'fusion': fusion,
+            'nll': oof_nll,
+            'acc': oof_acc,
+            'errors': oof_err,
+            'total': n_samples,
+            'n_folds': len(splits),
+            'mean_weights': {n: round(float(w), 6) for n, w in zip(names, mean_w.tolist())},
+            'mean_temps': {n: round(float(t), 4) for n, t in zip(names, mean_t.tolist())},
+            'fold_weights': [[round(v, 6) for v in fw] for fw in fold_weights],
+            'fold_temps': [[round(v, 4) for v in ft] for ft in fold_temps],
+        }
+        if return_oof_preds:
+            out['oof_preds'] = [int(v) for v in preds_np.tolist()]
+        return out
+
+    # Pure-Python fallback
+    logits_py = {n: _to_2d_float_lists(model_logits[n]) for n in names}
+    n_classes = len(logits_py[names[0]][0])
+    oof_ens_lp_py: list[list[float]] = [[0.0] * n_classes for _ in range(n_samples)]
+    fold_weights = []
+    fold_temps = []
+
+    for tr_idx, va_idx in splits:
+        y_tr = [y_list[i] for i in tr_idx]
+        temps = [_fit_temperature_py([logits_py[n][i] for i in tr_idx], y_tr, bounds=temp_bounds) for n in names]
+        tr_lps = [_log_softmax_mat_py([logits_py[n][i] for i in tr_idx], temp=t) for n, t in zip(names, temps)]
+        va_lps = [_log_softmax_mat_py([logits_py[n][i] for i in va_idx], temp=t) for n, t in zip(names, temps)]
+
+        w_opt = _fit_weights_constrained_py(tr_lps, y_tr, fusion=fusion, eff_min=eff_min, eff_max=eff_max, reg_lambda=reg_lambda)
+        fold_weights.append([float(v) for v in w_opt])
+        fold_temps.append([float(t) for t in temps])
+
+        comb_va = _combine_logprobs_py(va_lps, w_opt, fusion=fusion)
+        for pos, row in zip(va_idx, comb_va):
+            oof_ens_lp_py[pos] = row
+
+    oof_nll, oof_acc, oof_err, oof_preds = _eval_logprobs_metrics_py(oof_ens_lp_py, y_list)
+    mean_w = [sum(fw[m] for fw in fold_weights) / len(fold_weights) for m in range(m_count)]
+    w_s = sum(mean_w) or 1.0
+    mean_w = [w / w_s for w in mean_w]
+    mean_t = [sum(ft[m] for ft in fold_temps) / len(fold_temps) for m in range(m_count)]
+
+    out = {
+        'fusion': fusion,
+        'nll': float(oof_nll),
+        'acc': float(oof_acc),
+        'errors': int(oof_err),
+        'total': n_samples,
+        'n_folds': len(splits),
+        'mean_weights': {n: round(float(w), 6) for n, w in zip(names, mean_w)},
+        'mean_temps': {n: round(float(t), 4) for n, t in zip(names, mean_t)},
+        'fold_weights': [[round(v, 6) for v in fw] for fw in fold_weights],
+        'fold_temps': [[round(v, 4) for v in ft] for ft in fold_temps],
+    }
+    if return_oof_preds:
+        out['oof_preds'] = oof_preds
+    return out
+
+
+def evaluate_single_model_nested_cv(
+    logits: Any,
+    y: Any,
+    n_splits: int = DEFAULT_CV_FOLDS,
+    seed: int = CV_SEED,
+    temp_bounds: tuple[float, float] = (DEFAULT_MIN_TEMP, DEFAULT_MAX_TEMP),
+    return_oof_preds: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a single model both uncalibrated (T=1) and Nested-CV temperature-calibrated."""
+    y_list = _to_int_list(y)
+    n_samples = len(y_list)
+
+    if np is not None and scipy_log_softmax is not None:
+        logits_np = (
+            logits.detach().cpu().float().numpy().astype(np.float64)
+            if hasattr(logits, 'detach')
+            else np.asarray(logits, dtype=np.float64)
+        )
+        y_np = np.asarray(y_list, dtype=np.int64)
+        raw_lp = scipy_log_softmax(logits_np, axis=-1)
+        raw_preds = raw_lp.argmax(axis=-1)
+        raw_nll = float(-np.mean(raw_lp[np.arange(n_samples), y_np]))
+        raw_acc = float(np.mean(raw_preds == y_np))
+        raw_err = int(np.sum(raw_preds != y_np))
+    else:
+        logits_py = _to_2d_float_lists(logits)
+        raw_lp_py = _log_softmax_mat_py(logits_py, temp=1.0)
+        raw_nll, raw_acc, raw_err, raw_preds_list = _eval_logprobs_metrics_py(raw_lp_py, y_list)
+        raw_preds = raw_preds_list
+
+    cal = evaluate_ensemble_nested_cv(
+        {'single': logits},
+        y_list,
+        fusion='log_prob',
+        n_splits=n_splits,
+        seed=seed,
+        temp_bounds=temp_bounds,
+        weight_bounds=(1.0, 1.0),
+        reg_lambda=0.0,
+        return_oof_preds=return_oof_preds,
+    )
+    out = {
+        'raw_nll': float(raw_nll),
+        'raw_acc': float(raw_acc),
+        'raw_errors': int(raw_err),
+        'cal_nll': float(cal['nll']),
+        'cal_acc': float(cal['acc']),
+        'cal_errors': int(cal['errors']),
+        'total': n_samples,
+        'mean_temp': float(cal['mean_temps']['single']),
+    }
+    if return_oof_preds:
+        out['oof_preds'] = cal['oof_preds']
+        out['raw_preds'] = [int(v) for v in (raw_preds.tolist() if hasattr(raw_preds, 'tolist') else raw_preds)]
+    return out
+
+
+# ==============================================================================
+# Diversity & Statistical Significance Diagnostics (Stage 2 / Stage 4 Gates)
+# ==============================================================================
+
+def compute_error_jaccard(preds_a: Any, preds_b: Any, y: Any) -> dict[str, Any]:
+    """Compute Jaccard similarity between error sets of two models."""
+    pa = _to_int_list(preds_a)
+    pb = _to_int_list(preds_b)
+    yt = _to_int_list(y)
+    if not (len(pa) == len(pb) == len(yt)):
+        raise ValueError('Mismatched lengths in compute_error_jaccard')
+    err_a = {i for i, (p, t) in enumerate(zip(pa, yt)) if p != t}
+    err_b = {i for i, (p, t) in enumerate(zip(pb, yt)) if p != t}
+    inter = len(err_a & err_b)
+    union = len(err_a | err_b)
+    jaccard = float(inter / union) if union > 0 else 0.0
+    return {
+        'err_a': len(err_a),
+        'err_b': len(err_b),
+        'intersection': inter,
+        'union': union,
+        'jaccard': round(jaccard, 6),
+    }
+
+
+def compute_pairwise_error_jaccard(model_preds: dict[str, Any], y: Any) -> dict[str, dict[str, Any]]:
+    names = list(model_preds.keys())
+    out: dict[str, dict[str, Any]] = {}
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            res = compute_error_jaccard(model_preds[a], model_preds[b], y)
+            out.setdefault(a, {})[b] = res
+            out.setdefault(b, {})[a] = {
+                'err_a': res['err_b'],
+                'err_b': res['err_a'],
+                'intersection': res['intersection'],
+                'union': res['union'],
+                'jaccard': res['jaccard'],
+            }
+    return out
+
+
+def compute_mcnemar_exact(preds_a: Any, preds_b: Any, y: Any) -> dict[str, Any]:
+    """Exact two-sided binomial McNemar test between two classifiers."""
+    pa = _to_int_list(preds_a)
+    pb = _to_int_list(preds_b)
+    yt = _to_int_list(y)
+    if not (len(pa) == len(pb) == len(yt)):
+        raise ValueError('Mismatched lengths in compute_mcnemar_exact')
+
+    n01 = 0  # A correct, B wrong
+    n10 = 0  # A wrong, B correct
+    both_wrong = 0
+    both_right = 0
+    for a, b, t in zip(pa, pb, yt):
+        ca = (a == t)
+        cb = (b == t)
+        if ca and cb:
+            both_right += 1
+        elif ca and not cb:
+            n01 += 1
+        elif not ca and cb:
+            n10 += 1
+        else:
+            both_wrong += 1
+
+    n_disc = n01 + n10
+    if n_disc == 0:
+        p_val = 1.0
+    else:
+        k_min = min(n01, n10)
+        # Exact binomial tail: 2 * sum_{k=0..k_min} C(n_disc, k) * 0.5^n_disc
+        tail = sum(math.comb(n_disc, k) for k in range(k_min + 1)) * (0.5 ** n_disc)
+        p_val = min(1.0, 2.0 * tail)
+
+    return {
+        'both_correct': both_right,
+        'both_wrong': both_wrong,
+        'n01_a_right_b_wrong': n01,
+        'n10_a_wrong_b_right': n10,
+        'discordant_total': n_disc,
+        'p_value': float(p_val),
+    }
+
+
+# ==============================================================================
+# Backward-Compatible List API (NLL-Primary, Optional Test, Nested CV)
+# ==============================================================================
+
+def _probs_to_log_logits_py(probs_mat: list[list[float]]) -> list[list[float]]:
+    return [[math.log(max(float(p), 1e-12)) for p in row] for row in probs_mat]
 
 
 def optimize_weights_and_temps_from_lists(
     val_probs_list: list[list[list[float]]],
     val_targets: list[int],
-    test_probs_list: list[list[list[float]]],
-    test_targets: list[int],
+    test_probs_list: list[list[list[float]]] | None,
+    test_targets: list[int] | None,
     model_names: list[str],
-    tta_label: str = '8-View Multi-Scale TTA',
+    tta_label: str = '2-View HFlip TTA',
     min_weight: float = DEFAULT_MIN_WEIGHT,
     max_weight: float = DEFAULT_MAX_WEIGHT,
     min_temp: float = DEFAULT_MIN_TEMP,
     max_temp: float = DEFAULT_MAX_TEMP,
     cv_folds: int = DEFAULT_CV_FOLDS,
-    reg_grid: tuple[float, ...] = DEFAULT_REG_GRID,
+    reg_lambda: float = DEFAULT_REG_LAMBDA,
 ) -> dict[str, Any]:
-    """Fit per-model temperatures and constrained L2-regularized weights strictly on Val with K-fold OOF CV."""
+    """
+    Backward-compatible optimizer accepting probability (or log-prob) lists.
+    Strictly uses NLL-primary Nested 5-Fold CV on Val/OOF and keeps Test sealed
+    whenever test_probs_list is None.
+    """
     m_count = len(val_probs_list)
-    if m_count == 0 or len(test_probs_list) != m_count or len(model_names) != m_count:
+    if m_count == 0 or len(model_names) != m_count:
         raise ValueError('Mismatched model counts in optimize_weights_and_temps_from_lists')
+    if test_probs_list is not None and len(test_probs_list) != m_count:
+        raise ValueError('Mismatched test_probs_list length')
 
+    val_logits_dict = {n: _probs_to_log_logits_py(p) for n, p in zip(model_names, val_probs_list)}
     n_val = len(val_targets)
-    n_test = len(test_targets)
+    n_test = len(test_targets) if test_targets is not None else 0
     eff_min, eff_max = _resolve_weight_bounds(m_count, min_weight, max_weight)
-    folds = _make_stratified_folds(val_targets, n_folds=cv_folds, seed=SEED)
-    use_cv = (len(folds) >= 2 and n_val >= 4 and m_count > 1)
-
-    # Full-Val temperature calibration + fold-isolated calibrated slices (zero fold leakage)
-    full_temps = [_fit_temp_py(val_probs_list[m], val_targets, min_temp=min_temp, max_temp=max_temp) for m in range(m_count)]
-    cal_val_list = [[_apply_temp_row(r, full_temps[m]) for r in val_probs_list[m]] for m in range(m_count)]
-    cal_test_list = [[_apply_temp_row(r, full_temps[m]) for r in test_probs_list[m]] for m in range(m_count)]
-
-    fold_bundles: list[dict[str, Any]] = []
-    if use_cv:
-        for fold_val_idx in folds:
-            val_set = set(fold_val_idx)
-            tr_idx = [i for i in range(n_val) if i not in val_set]
-            tr_targets = [val_targets[i] for i in tr_idx]
-            raw_tr = [[val_probs_list[m][i] for i in tr_idx] for m in range(m_count)]
-            raw_va = [[val_probs_list[m][i] for i in fold_val_idx] for m in range(m_count)]
-            cal_tr = []
-            cal_va = []
-            for m in range(m_count):
-                f_temp = _fit_temp_py(raw_tr[m], tr_targets, min_temp=min_temp, max_temp=max_temp)
-                cal_tr.append([_apply_temp_row(r, f_temp) for r in raw_tr[m]])
-                cal_va.append([_apply_temp_row(r, f_temp) for r in raw_va[m]])
-            fold_bundles.append({
-                'va_idx': fold_val_idx,
-                'tr_targets': tr_targets,
-                'raw_tr': raw_tr,
-                'raw_va': raw_va,
-                'cal_tr': cal_tr,
-                'cal_va': cal_va,
-            })
 
     results: dict[str, Any] = {}
-    equal_w = [1.0 / m_count] * m_count
+    equal_w = {n: round(1.0 / m_count, 6) for n in model_names}
+    ones_t = {n: 1.0 for n in model_names}
 
-    for mode, mode_label in (('arith', '確率平均'), ('poe', '対数確率融合')):
-        # 1. Equal-weight uncalibrated baseline (OOF == Val since 0 fitted params)
-        eq_val_nll, eq_val_acc, eq_val_err = _eval_probs_metrics_py(
-            _combine_probs_py(val_probs_list, equal_w, mode=mode), val_targets
-        )
-        eq_test_nll, eq_test_acc, eq_test_err = _eval_probs_metrics_py(
-            _combine_probs_py(test_probs_list, equal_w, mode=mode), test_targets
-        )
-        eq_val_dict = {'nll': eq_val_nll, 'acc': eq_val_acc, 'errors': eq_val_err, 'total': n_val}
-        results[f'{tta_label} | {mode_label} (Equal)'] = {
-            'mode': mode,
+    for fusion, mode_key, mode_label in (('log_prob', 'poe', '対数確率融合'), ('prob', 'arith', '確率平均')):
+        # Equal-weight uncalibrated baseline
+        eq_lps = [_log_softmax_mat_py(val_logits_dict[n], 1.0) for n in model_names]
+        eq_comb = _combine_logprobs_py(eq_lps, [1.0 / m_count] * m_count, fusion=fusion)
+        eq_nll, eq_acc, eq_err, _ = _eval_logprobs_metrics_py(eq_comb, val_targets)
+        eq_dict = {'nll': eq_nll, 'acc': eq_acc, 'errors': eq_err, 'total': n_val}
+        eq_entry: dict[str, Any] = {
+            'mode': mode_key,
+            'fusion': fusion,
             'variant': 'equal',
             'reg_lambda': 0.0,
-            'weights': {n: round(w, 4) for n, w in zip(model_names, equal_w)},
-            'temperatures': {n: 1.0 for n in model_names},
-            'oof_val': dict(eq_val_dict),
-            'val': eq_val_dict,
-            'test': {'nll': eq_test_nll, 'acc': eq_test_acc, 'errors': eq_test_err, 'total': n_test},
+            'weights': dict(equal_w),
+            'temperatures': dict(ones_t),
+            'oof_val': dict(eq_dict),
+            'val': eq_dict,
+            'test': None,
         }
+        if test_probs_list is not None and test_targets is not None:
+            t_lps = [_log_softmax_mat_py(_probs_to_log_logits_py(p), 1.0) for p in test_probs_list]
+            t_comb = _combine_logprobs_py(t_lps, [1.0 / m_count] * m_count, fusion=fusion)
+            t_nll, t_acc, t_err, _ = _eval_logprobs_metrics_py(t_comb, test_targets)
+            eq_entry['test'] = {'nll': t_nll, 'acc': t_acc, 'errors': t_err, 'total': n_test}
+        results[f'{tta_label} | {mode_label} (Equal)'] = eq_entry
 
-        # 2 & 3. Regularized T=1 and Cal+Reg across L2 penalty grid using Stratified K-fold OOF CV
-        variants = [
-            ('reg_t1', f'{tta_label} | {mode_label} (Val-Opt Reg, T=1)', False, val_probs_list, test_probs_list, [1.0] * m_count),
-            ('cal_reg', f'{tta_label} | {mode_label} (Val-Opt Cal+Reg)', True, cal_val_list, cal_test_list, full_temps),
-        ]
-        for var_key, method_name, use_cal, src_val, src_test, var_temps in variants:
-            best_cand: dict[str, Any] | None = None
-            for reg_lam in reg_grid:
-                full_w, full_val_nll, full_val_acc, full_val_err = _fit_weights_constrained_py(
-                    src_val, val_targets, mode, eff_min, eff_max, float(reg_lam)
-                )
-                if use_cv:
-                    oof_preds: list[list[float]] = [[] for _ in range(n_val)]
-                    for fb in fold_bundles:
-                        tr_p = fb['cal_tr'] if use_cal else fb['raw_tr']
-                        va_p = fb['cal_va'] if use_cal else fb['raw_va']
-                        fold_w, _, _, _ = _fit_weights_constrained_py(
-                            tr_p, fb['tr_targets'], mode, eff_min, eff_max, float(reg_lam)
-                        )
-                        fold_va_pred = _combine_probs_py(va_p, fold_w, mode=mode)
-                        for idx, row in zip(fb['va_idx'], fold_va_pred):
-                            oof_preds[idx] = row
-                    oof_nll, oof_acc, oof_err = _eval_probs_metrics_py(oof_preds, val_targets)
-                else:
-                    oof_nll, oof_acc, oof_err = full_val_nll, full_val_acc, full_val_err
+        # 2-stage Nested CV (Calibrated + L2 Regularized)
+        nested = evaluate_ensemble_nested_cv(
+            val_logits_dict,
+            val_targets,
+            fusion=fusion,
+            n_splits=cv_folds,
+            seed=CV_SEED,
+            temp_bounds=(min_temp, max_temp),
+            weight_bounds=(eff_min, eff_max),
+            reg_lambda=reg_lambda,
+        )
+        # Full-Val fitted parameters for inference export
+        full_temps = {
+            n: round(fit_temperature(val_logits_dict[n], val_targets, bounds=(min_temp, max_temp)), 4)
+            for n in model_names
+        }
+        cal_val_lps = [_log_softmax_mat_py(val_logits_dict[n], full_temps[n]) for n in model_names]
+        full_w_list = _fit_weights_constrained_py(
+            cal_val_lps, val_targets, fusion=fusion, eff_min=eff_min, eff_max=eff_max, reg_lambda=reg_lambda
+        )
+        full_val_comb = _combine_logprobs_py(cal_val_lps, full_w_list, fusion=fusion)
+        full_val_nll, full_val_acc, full_val_err, _ = _eval_logprobs_metrics_py(full_val_comb, val_targets)
 
-                score = _select_score_key(oof_acc, oof_nll, full_val_acc, full_val_nll, full_w)
-                if best_cand is None or score < best_cand['score']:
-                    best_cand = {
-                        'score': score,
-                        'reg_lambda': float(reg_lam),
-                        'weights': full_w,
-                        'oof_val': {'nll': oof_nll, 'acc': oof_acc, 'errors': oof_err, 'total': n_val},
-                        'val': {'nll': full_val_nll, 'acc': full_val_acc, 'errors': full_val_err, 'total': n_val},
-                    }
+        mean_weights = nested['mean_weights']
+        mean_temps = nested['mean_temps']
+        cal_entry: dict[str, Any] = {
+            'mode': mode_key,
+            'fusion': fusion,
+            'variant': 'nested_cv_cal_reg',
+            'reg_lambda': float(reg_lambda),
+            'weights': mean_weights,
+            'full_fit_weights': {n: round(w, 6) for n, w in zip(model_names, full_w_list)},
+            'temperatures': mean_temps,
+            'full_fit_temperatures': full_temps,
+            'oof_val': {'nll': nested['nll'], 'acc': nested['acc'], 'errors': nested['errors'], 'total': n_val},
+            'val': {'nll': full_val_nll, 'acc': full_val_acc, 'errors': full_val_err, 'total': n_val},
+            'test': None,
+        }
+        if test_probs_list is not None and test_targets is not None:
+            t_cal_lps = [
+                _log_softmax_mat_py(_probs_to_log_logits_py(p), mean_temps[n])
+                for n, p in zip(model_names, test_probs_list)
+            ]
+            t_w = [mean_weights[n] for n in model_names]
+            t_comb = _combine_logprobs_py(t_cal_lps, t_w, fusion=fusion)
+            t_nll, t_acc, t_err, _ = _eval_logprobs_metrics_py(t_comb, test_targets)
+            cal_entry['test'] = {'nll': t_nll, 'acc': t_acc, 'errors': t_err, 'total': n_test}
 
-            assert best_cand is not None
-            test_nll, test_acc, test_err = _eval_probs_metrics_py(
-                _combine_probs_py(src_test, best_cand['weights'], mode=mode), test_targets
-            )
-            results[method_name] = {
-                'mode': mode,
-                'variant': var_key,
-                'reg_lambda': best_cand['reg_lambda'],
-                'weights': {n: round(val, 4) for n, val in zip(model_names, best_cand['weights'])},
-                'temperatures': {n: round(t, 3) for n, t in zip(model_names, var_temps)},
-                'oof_val': best_cand['oof_val'],
-                'val': best_cand['val'],
-                'test': {'nll': test_nll, 'acc': test_acc, 'errors': test_err, 'total': n_test},
-            }
+        results[f'{tta_label} | {mode_label} (Nested-CV Cal+Reg)'] = cal_entry
 
     best_method = min(
         results.keys(),
         key=lambda k: _select_score_key(
-            results[k]['oof_val']['acc'],
             results[k]['oof_val']['nll'],
-            results[k]['val']['acc'],
-            results[k]['val']['nll'],
+            results[k]['oof_val']['errors'],
             list(results[k]['weights'].values()),
+            results[k]['val']['nll'],
+            results[k]['val']['errors'],
         ),
     )
     best_entry = results[best_method]
@@ -425,7 +883,9 @@ def optimize_weights_and_temps_from_lists(
             'eff_max_weight': round(eff_max, 4),
             'min_temp': round(float(min_temp), 3),
             'max_temp': round(float(max_temp), 3),
-            'cv_folds': int(len(folds) if use_cv else 1),
+            'reg_lambda': float(reg_lambda),
+            'cv_folds': int(cv_folds),
+            'cv_seed': CV_SEED,
         },
         'temperatures': dict(best_entry['temperatures']),
         'methods': results,
@@ -433,12 +893,12 @@ def optimize_weights_and_temps_from_lists(
         'weights': dict(best_entry['weights']),
         'best_oof_val_result': {'method': best_method, **best_entry['oof_val']},
         'best_val_result': best_val_payload,
-        'best_test_result': {'method': best_method, **best_entry['test']},
+        'best_test_result': {'method': best_method, **best_entry['test']} if best_entry['test'] is not None else None,
     }
 
 
 # ==============================================================================
-# PyTorch Fast Path for Real Checkpoints
+# Cache Loading, Logit Extraction, Alignment & Freezing
 # ==============================================================================
 
 def _find_cifar10_batches_dir(data_dir: str = '') -> str | None:
@@ -459,7 +919,7 @@ def _find_cifar10_batches_dir(data_dir: str = '') -> str | None:
     return None
 
 
-def _load_cifar10_targets_py(batches_dir: str):
+def _load_cifar10_train_targets_and_val_idx(batches_dir: str) -> tuple[list[int], list[int]]:
     import torch
 
     train_targets: list[int] = []
@@ -468,446 +928,757 @@ def _load_cifar10_targets_py(batches_dir: str):
             entry = pickle.load(f, encoding='latin1')
             train_targets.extend(entry['labels'])
 
+    n_all = len(train_targets)
+    n_train = int(n_all * VALID_RATIO)
+    gen = torch.Generator().manual_seed(SEED)
+    perm = torch.randperm(n_all, generator=gen)
+    valid_idx = [int(i) for i in perm[n_train:].tolist()]
+    return [int(v) for v in train_targets], valid_idx
+
+
+def _load_cifar10_test_targets(batches_dir: str) -> list[int]:
     with open(os.path.join(batches_dir, 'test_batch'), 'rb') as f:
         test_entry = pickle.load(f, encoding='latin1')
-        test_targets: list[int] = list(test_entry['labels'])
-
-    y_all = torch.tensor(train_targets, dtype=torch.long)
-    y_test = torch.tensor(test_targets, dtype=torch.long)
-
-    n_train = int(len(y_all) * VALID_RATIO)
-    gen = torch.Generator().manual_seed(SEED)
-    perm = torch.randperm(len(y_all), generator=gen)
-    valid_idx = perm[n_train:]
-    return y_all[valid_idx], y_test
+        return [int(v) for v in test_entry['labels']]
 
 
-def _apply_temp_tensor(probs, temp: float):
-    import torch.nn.functional as F
-    inv_t = 1.0 / max(1e-6, float(temp))
-    return F.softmax(probs.float().clamp(min=1e-12).log() * inv_t, dim=-1)
-
-
-def _eval_tensor(probs, targets) -> tuple[float, float, int]:
-    import torch.nn.functional as F
-    n = targets.numel()
-    nll = F.nll_loss(probs.clamp(min=1e-12).log(), targets).item()
-    correct = int((probs.argmax(dim=-1) == targets).sum().item())
-    return float(nll), float(correct / max(1, n)), int(n - correct)
-
-
-def _combine_tensors(probs_stack, weights_list: list[float], mode: str):
+def extract_logits_from_cache(obj: dict[str, Any], view: str = '2v'):
+    """
+    Extract raw float32 logits from either v5 raw-logit caches or legacy v4 prob caches.
+    Supported views: '1v' (orig), '2v' (orig+hflip mean), '8v' (legacy multi-scale).
+    """
     import torch
-    import torch.nn.functional as F
-    w = torch.tensor(weights_list, dtype=torch.float32).view(-1, 1, 1)
-    w = w / w.sum()
-    if mode == 'arith':
-        return (probs_stack * w).sum(dim=0)
-    log_p = probs_stack.clamp(min=1e-12).log()
-    return F.softmax((log_p * w).sum(dim=0), dim=-1)
+
+    views_dict = obj.get('views') if isinstance(obj.get('views'), dict) else {}
+
+    def _to_np_or_t(val):
+        if np is not None:
+            return val.detach().cpu().float().numpy().astype(np.float64) if torch.is_tensor(val) else np.asarray(val, dtype=np.float64)
+        return val.detach().cpu().float().tolist() if torch.is_tensor(val) else val
+
+    if view == '1v':
+        for k in ('logits_1v', 'logits_orig'):
+            if k in obj and obj[k] is not None:
+                return _to_np_or_t(obj[k])
+        if 'orig' in views_dict:
+            return _to_np_or_t(views_dict['orig'])
+    elif view == '2v':
+        if 'logits_2v' in obj and obj['logits_2v'] is not None:
+            return _to_np_or_t(obj['logits_2v'])
+        if 'logits_orig' in obj and 'logits_hflip' in obj:
+            return _to_np_or_t(0.5 * (obj['logits_orig'].float() + obj['logits_hflip'].float()))
+        if 'orig' in views_dict and 'hflip' in views_dict:
+            return _to_np_or_t(0.5 * (views_dict['orig'].float() + views_dict['hflip'].float()))
+        if 'tta2_probs' in obj and obj['tta2_probs'] is not None:
+            return _to_np_or_t(obj['tta2_probs'].float().clamp(min=1e-12).log())
+    elif view == '8v':
+        if 'logits_8v' in obj and obj['logits_8v'] is not None:
+            return _to_np_or_t(obj['logits_8v'])
+        if 'tta_probs' in obj and obj['tta_probs'] is not None:
+            return _to_np_or_t(obj['tta_probs'].float().clamp(min=1e-12).log())
+
+    return None
 
 
-def _fit_temp_torch(
-    probs_t,
-    targets_t,
-    min_temp: float = DEFAULT_MIN_TEMP,
-    max_temp: float = DEFAULT_MAX_TEMP,
-) -> float:
-    import torch.nn.functional as F
+def _torch_load(path: Path) -> Any:
+    import torch
 
-    lo = min(float(min_temp), float(max_temp))
-    hi = max(float(min_temp), float(max_temp))
-    log_p = probs_t.float().clamp(min=1e-12).log()
-    best_t = min(max(1.0, lo), hi)
-    best_score = (float('inf'), 0.0)
-    steps = max(1, int(round((hi - lo) / 0.05)))
-    coarse_grid = [round(min(hi, lo + 0.05 * i), 4) for i in range(steps + 1)]
-    if hi not in coarse_grid:
-        coarse_grid.append(round(hi, 4))
-    if lo <= 1.0 <= hi and 1.0 not in coarse_grid:
-        coarse_grid.append(1.0)
-
-    def _eval_t(t_val: float) -> tuple[float, float]:
-        ls = F.log_softmax(log_p * (1.0 / max(1e-6, float(t_val))), dim=-1)
-        nll = F.nll_loss(ls, targets_t).item()
-        acc = float((ls.argmax(dim=-1) == targets_t).sum().item() / max(1, targets_t.numel()))
-        return float(nll), acc
-
-    for t in coarse_grid:
-        nll, acc = _eval_t(t)
-        sc = (nll, -acc)
-        if sc < best_score:
-            best_score = sc
-            best_t = t
-
-    for d in range(-4, 5):
-        t = round(max(lo, min(hi, best_t + 0.01 * d)), 4)
-        nll, acc = _eval_t(t)
-        sc = (nll, -acc)
-        if sc < best_score:
-            best_score = sc
-            best_t = t
-    return round(float(best_t), 4)
+    try:
+        return torch.load(path, map_location='cpu', weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location='cpu')
 
 
-def _fit_weights_constrained_torch(
-    probs_stack,
-    targets_t,
-    mode: str,
-    eff_min: float,
-    eff_max: float,
+def _prune_and_renormalize_weights(weights: dict[str, float], threshold: float = 1e-4) -> dict[str, float]:
+    kept = {k: (float(v) if float(v) >= threshold else 0.0) for k, v in weights.items()}
+    tot = sum(kept.values())
+    if tot <= 0:
+        n = max(1, len(kept))
+        return {k: round(1.0 / n, 6) for k in kept}
+    return {k: round(v / tot, 6) for k, v in kept.items()}
+
+
+def _optimize_logit_bundle(
+    model_logits_by_view: dict[str, dict[str, Any]],
+    model_meta: dict[str, dict[str, Any]],
+    y: list[int],
+    bundle_name: str,
+    min_weight: float,
+    max_weight: float,
+    min_temp: float,
+    max_temp: float,
     reg_lambda: float,
-) -> tuple[list[float], float, float, int]:
-    import torch
-    import torch.nn.functional as F
-
-    m_count = int(probs_stack.size(0))
-    n_samples = int(targets_t.numel())
-    w = [1.0 / m_count] * m_count
-    log_stack = probs_stack.clamp(min=1e-12).log() if mode != 'arith' else None
-
-    def _eval_w(weights_list: list[float]) -> tuple[float, float, int]:
-        wt = torch.tensor(weights_list, dtype=torch.float32).view(-1, 1, 1)
-        wt = wt / wt.sum()
-        if mode == 'arith':
-            p = (probs_stack * wt).sum(dim=0)
-            nll = F.nll_loss(p.clamp(min=1e-12).log(), targets_t).item()
-            correct = int((p.argmax(dim=-1) == targets_t).sum().item())
-        else:
-            assert log_stack is not None
-            ls = F.log_softmax((log_stack * wt).sum(dim=0), dim=-1)
-            nll = F.nll_loss(ls, targets_t).item()
-            correct = int((ls.argmax(dim=-1) == targets_t).sum().item())
-        return float(nll), float(correct / max(1, n_samples)), int(n_samples - correct)
-
-    best_nll, best_acc, best_err = _eval_w(w)
-    best_obj = (best_nll + reg_lambda * _weight_l2_penalty(w), -best_acc)
-
-    if m_count <= 1 or eff_max <= eff_min + 1e-9:
-        return w, best_nll, best_acc, best_err
-
-    for step in (0.10, 0.05, 0.02, 0.01):
-        improved = True
-        while improved:
-            improved = False
-            for i in range(m_count):
-                for j in range(m_count):
-                    if i == j:
-                        continue
-                    if w[i] + step > eff_max + 1e-9 or w[j] - step < eff_min - 1e-9:
-                        continue
-                    cand_w = list(w)
-                    cand_w[i] = min(eff_max, round(cand_w[i] + step, 6))
-                    cand_w[j] = max(eff_min, round(cand_w[j] - step, 6))
-                    s = sum(cand_w)
-                    if s <= 0:
-                        continue
-                    cand_w = [cw / s for cw in cand_w]
-                    if any(cw < eff_min - 1e-9 or cw > eff_max + 1e-9 for cw in cand_w):
-                        continue
-                    c_nll, c_acc, c_err = _eval_w(cand_w)
-                    c_obj = (c_nll + reg_lambda * _weight_l2_penalty(cand_w), -c_acc)
-                    if c_obj[0] < best_obj[0] - 1e-9 or (abs(c_obj[0] - best_obj[0]) <= 1e-9 and c_obj[1] < best_obj[1]):
-                        w = cand_w
-                        best_nll, best_acc, best_err = c_nll, c_acc, c_err
-                        best_obj = c_obj
-                        improved = True
-
-    return w, best_nll, best_acc, best_err
-
-
-def optimize_with_torch(
-    val_probs_tensors: list[Any],
-    y_valid,
-    test_probs_tensors: list[Any],
-    y_test,
-    model_names: list[str],
-    tta_label: str,
-    min_weight: float = DEFAULT_MIN_WEIGHT,
-    max_weight: float = DEFAULT_MAX_WEIGHT,
-    min_temp: float = DEFAULT_MIN_TEMP,
-    max_temp: float = DEFAULT_MAX_TEMP,
-    cv_folds: int = DEFAULT_CV_FOLDS,
-    reg_grid: tuple[float, ...] = DEFAULT_REG_GRID,
+    cv_folds: int,
 ) -> dict[str, Any]:
-    import torch
+    """
+    Evaluate single-model calibrated Nested CV, candidate TTA schemes
+    (all_2v, vit_2v_cnn_1v, all_1v), and both fusion modes (log_prob, prob).
+    """
+    model_names = list(model_meta.keys())
+    single_models: dict[str, Any] = {}
+    single_preds: dict[str, dict[str, Any]] = {}
 
-    m_count = len(val_probs_tensors)
-    raw_val_stack = torch.stack([p.float() for p in val_probs_tensors], dim=0)
-    raw_test_stack = torch.stack([p.float() for p in test_probs_tensors], dim=0)
-    n_val = int(y_valid.numel())
-    n_test = int(y_test.numel())
-    n_classes = int(raw_val_stack.size(-1))
-
-    eff_min, eff_max = _resolve_weight_bounds(m_count, min_weight, max_weight)
-    folds = _make_stratified_folds([int(v) for v in y_valid.tolist()], n_folds=cv_folds, seed=SEED)
-    use_cv = (len(folds) >= 2 and n_val >= 4 and m_count > 1)
-
-    full_temps = [_fit_temp_torch(raw_val_stack[m], y_valid, min_temp=min_temp, max_temp=max_temp) for m in range(m_count)]
-    cal_val_stack = torch.stack([_apply_temp_tensor(raw_val_stack[m], full_temps[m]) for m in range(m_count)], dim=0)
-    cal_test_stack = torch.stack([_apply_temp_tensor(raw_test_stack[m], full_temps[m]) for m in range(m_count)], dim=0)
-
-    fold_bundles: list[dict[str, Any]] = []
-    if use_cv:
-        for fold_val_idx in folds:
-            val_set = set(fold_val_idx)
-            tr_idx = [i for i in range(n_val) if i not in val_set]
-            tr_idx_t = torch.tensor(tr_idx, dtype=torch.long)
-            va_idx_t = torch.tensor(fold_val_idx, dtype=torch.long)
-            tr_targets_t = y_valid[tr_idx_t]
-            raw_tr = raw_val_stack[:, tr_idx_t, :]
-            raw_va = raw_val_stack[:, va_idx_t, :]
-            cal_tr_parts = []
-            cal_va_parts = []
-            for m in range(m_count):
-                f_temp = _fit_temp_torch(raw_tr[m], tr_targets_t, min_temp=min_temp, max_temp=max_temp)
-                cal_tr_parts.append(_apply_temp_tensor(raw_tr[m], f_temp))
-                cal_va_parts.append(_apply_temp_tensor(raw_va[m], f_temp))
-            fold_bundles.append({
-                'va_idx_t': va_idx_t,
-                'tr_targets_t': tr_targets_t,
-                'raw_tr': raw_tr,
-                'raw_va': raw_va,
-                'cal_tr': torch.stack(cal_tr_parts, dim=0),
-                'cal_va': torch.stack(cal_va_parts, dim=0),
-            })
-
-    results: dict[str, Any] = {}
-    equal_w = [1.0 / m_count] * m_count
-
-    for mode, mode_label in (('arith', '確率平均'), ('poe', '対数確率融合')):
-        eq_val_nll, eq_val_acc, eq_val_err = _eval_tensor(_combine_tensors(raw_val_stack, equal_w, mode), y_valid)
-        eq_test_nll, eq_test_acc, eq_test_err = _eval_tensor(_combine_tensors(raw_test_stack, equal_w, mode), y_test)
-        eq_val_dict = {'nll': eq_val_nll, 'acc': eq_val_acc, 'errors': eq_val_err, 'total': n_val}
-        results[f'{tta_label} | {mode_label} (Equal)'] = {
-            'mode': mode,
-            'variant': 'equal',
-            'reg_lambda': 0.0,
-            'weights': {n: round(val, 4) for n, val in zip(model_names, equal_w)},
-            'temperatures': {n: 1.0 for n in model_names},
-            'oof_val': dict(eq_val_dict),
-            'val': eq_val_dict,
-            'test': {'nll': eq_test_nll, 'acc': eq_test_acc, 'errors': eq_test_err, 'total': n_test},
-        }
-
-        variants = [
-            ('reg_t1', f'{tta_label} | {mode_label} (Val-Opt Reg, T=1)', False, raw_val_stack, raw_test_stack, [1.0] * m_count),
-            ('cal_reg', f'{tta_label} | {mode_label} (Val-Opt Cal+Reg)', True, cal_val_stack, cal_test_stack, full_temps),
-        ]
-        for var_key, method_name, use_cal, src_val, src_test, var_temps in variants:
-            best_cand: dict[str, Any] | None = None
-            for reg_lam in reg_grid:
-                full_w, full_val_nll, full_val_acc, full_val_err = _fit_weights_constrained_torch(
-                    src_val, y_valid, mode, eff_min, eff_max, float(reg_lam)
-                )
-                if use_cv:
-                    oof_probs = torch.empty((n_val, n_classes), dtype=torch.float32)
-                    for fb in fold_bundles:
-                        tr_p = fb['cal_tr'] if use_cal else fb['raw_tr']
-                        va_p = fb['cal_va'] if use_cal else fb['raw_va']
-                        fold_w, _, _, _ = _fit_weights_constrained_torch(
-                            tr_p, fb['tr_targets_t'], mode, eff_min, eff_max, float(reg_lam)
-                        )
-                        oof_probs[fb['va_idx_t']] = _combine_tensors(va_p, fold_w, mode)
-                    oof_nll, oof_acc, oof_err = _eval_tensor(oof_probs, y_valid)
-                else:
-                    oof_nll, oof_acc, oof_err = full_val_nll, full_val_acc, full_val_err
-
-                score = _select_score_key(oof_acc, oof_nll, full_val_acc, full_val_nll, full_w)
-                if best_cand is None or score < best_cand['score']:
-                    best_cand = {
-                        'score': score,
-                        'reg_lambda': float(reg_lam),
-                        'weights': full_w,
-                        'oof_val': {'nll': oof_nll, 'acc': oof_acc, 'errors': oof_err, 'total': n_val},
-                        'val': {'nll': full_val_nll, 'acc': full_val_acc, 'errors': full_val_err, 'total': n_val},
-                    }
-
-            assert best_cand is not None
-            test_nll, test_acc, test_err = _eval_tensor(
-                _combine_tensors(src_test, best_cand['weights'], mode), y_test
+    for mname in model_names:
+        views_avail = model_logits_by_view[mname]
+        single_models[mname] = {}
+        single_preds[mname] = {}
+        for vk, v_logits in views_avail.items():
+            sm = evaluate_single_model_nested_cv(
+                v_logits,
+                y,
+                n_splits=cv_folds,
+                seed=CV_SEED,
+                temp_bounds=(min_temp, max_temp),
+                return_oof_preds=True,
             )
-            results[method_name] = {
-                'mode': mode,
-                'variant': var_key,
-                'reg_lambda': best_cand['reg_lambda'],
-                'weights': {n: round(val, 4) for n, val in zip(model_names, best_cand['weights'])},
-                'temperatures': {n: round(t, 3) for n, t in zip(model_names, var_temps)},
-                'oof_val': best_cand['oof_val'],
-                'val': best_cand['val'],
-                'test': {'nll': test_nll, 'acc': test_acc, 'errors': test_err, 'total': n_test},
+            oof_p = sm.pop('oof_preds')
+            sm.pop('raw_preds', None)
+            single_models[mname][vk] = sm
+            single_preds[mname][vk] = oof_p
+
+    # Determine ConvNeXt preferred view (1v vs 2v by calibrated NLL)
+    conv_pref_view = None
+    if 'ConvNeXt-L' in single_models:
+        c_views = single_models['ConvNeXt-L']
+        if '1v' in c_views and '2v' in c_views:
+            conv_pref_view = '1v' if c_views['1v']['cal_nll'] <= c_views['2v']['cal_nll'] else '2v'
+        elif '1v' in c_views:
+            conv_pref_view = '1v'
+        elif '2v' in c_views:
+            conv_pref_view = '2v'
+
+    # Build TTA view schemes to compare leak-free
+    schemes: dict[str, dict[str, str]] = {}
+    if all('2v' in model_logits_by_view[m] for m in model_names):
+        schemes['2-View HFlip TTA'] = {m: '2v' for m in model_names}
+    if any(not model_meta[m].get('is_vit', True) for m in model_names):
+        mixed_map: dict[str, str] = {}
+        ok_mixed = True
+        for m in model_names:
+            if model_meta[m].get('is_vit', True):
+                if '2v' in model_logits_by_view[m]:
+                    mixed_map[m] = '2v'
+                elif '1v' in model_logits_by_view[m]:
+                    mixed_map[m] = '1v'
+                else:
+                    ok_mixed = False
+            else:
+                if '1v' in model_logits_by_view[m]:
+                    mixed_map[m] = '1v'
+                elif '2v' in model_logits_by_view[m]:
+                    mixed_map[m] = '2v'
+                else:
+                    ok_mixed = False
+        if ok_mixed and mixed_map not in schemes.values():
+            schemes['ViT 2-View + CNN 1-View'] = mixed_map
+    if all('1v' in model_logits_by_view[m] for m in model_names):
+        s_1v = {m: '1v' for m in model_names}
+        if s_1v not in schemes.values():
+            schemes['1-View Single'] = s_1v
+    if all('8v' in model_logits_by_view[m] for m in model_names):
+        schemes['8-View Multi-Scale TTA'] = {m: '8v' for m in model_names}
+    if not schemes:
+        # Fallback: pick each model's first available view
+        schemes['Available Views'] = {m: next(iter(model_logits_by_view[m].keys())) for m in model_names}
+
+    methods: dict[str, Any] = {}
+    best_preds_map: dict[str, list[int]] = {}
+    for tta_label, view_map in schemes.items():
+        logits_input = {m: model_logits_by_view[m][view_map[m]] for m in model_names}
+
+        # Equal-weight baseline (Calibrated & Uncalibrated)
+        for fusion, mode_key, mode_label in (('log_prob', 'poe', '対数確率融合'), ('prob', 'arith', '確率平均')):
+            eq_res = evaluate_ensemble_nested_cv(
+                logits_input,
+                y,
+                fusion=fusion,
+                n_splits=cv_folds,
+                seed=CV_SEED,
+                temp_bounds=(1.0, 1.0),
+                weight_bounds=(1.0 / max(1, len(model_names)), 1.0 / max(1, len(model_names))),
+                reg_lambda=0.0,
+                return_oof_preds=False,
+            )
+            methods[f'{tta_label} | {mode_label} (Equal T=1)'] = {
+                'tta_label': tta_label,
+                'view_map': dict(view_map),
+                'mode': mode_key,
+                'fusion': fusion,
+                'variant': 'equal',
+                'reg_lambda': 0.0,
+                'weights': eq_res['mean_weights'],
+                'temperatures': eq_res['mean_temps'],
+                'oof_val': {'nll': eq_res['nll'], 'acc': eq_res['acc'], 'errors': eq_res['errors'], 'total': eq_res['total']},
+                'val': {'nll': eq_res['nll'], 'acc': eq_res['acc'], 'errors': eq_res['errors'], 'total': eq_res['total']},
+                'test': None,
+            }
+
+            opt_res = evaluate_ensemble_nested_cv(
+                logits_input,
+                y,
+                fusion=fusion,
+                n_splits=cv_folds,
+                seed=CV_SEED,
+                temp_bounds=(min_temp, max_temp),
+                weight_bounds=(min_weight, max_weight),
+                reg_lambda=reg_lambda,
+                return_oof_preds=True,
+            )
+            opt_preds = opt_res.pop('oof_preds')
+            # Fit full-split parameters for downstream Stage 5 inference
+            full_temps = {
+                m: round(fit_temperature(logits_input[m], y, bounds=(min_temp, max_temp)), 4)
+                for m in model_names
+            }
+            pruned_weights = _prune_and_renormalize_weights(opt_res['mean_weights'], threshold=1e-4)
+            m_key = f'{tta_label} | {mode_label} (Nested-CV Cal+Reg)'
+            best_preds_map[m_key] = opt_preds
+            methods[m_key] = {
+                'tta_label': tta_label,
+                'view_map': dict(view_map),
+                'mode': mode_key,
+                'fusion': fusion,
+                'variant': 'nested_cv_cal_reg',
+                'reg_lambda': float(reg_lambda),
+                'weights': pruned_weights,
+                'raw_mean_weights': opt_res['mean_weights'],
+                'temperatures': opt_res['mean_temps'],
+                'full_fit_temperatures': full_temps,
+                'oof_val': {'nll': opt_res['nll'], 'acc': opt_res['acc'], 'errors': opt_res['errors'], 'total': opt_res['total']},
+                'val': {'nll': opt_res['nll'], 'acc': opt_res['acc'], 'errors': opt_res['errors'], 'total': opt_res['total']},
+                'test': None,
             }
 
     best_method = min(
-        results.keys(),
+        methods.keys(),
         key=lambda k: _select_score_key(
-            results[k]['oof_val']['acc'],
-            results[k]['oof_val']['nll'],
-            results[k]['val']['acc'],
-            results[k]['val']['nll'],
-            list(results[k]['weights'].values()),
+            methods[k]['oof_val']['nll'],
+            methods[k]['oof_val']['errors'],
+            list(methods[k]['weights'].values()),
         ),
     )
-    best_entry = results[best_method]
-    best_val_payload = {
-        'method': best_method,
-        **best_entry['val'],
-        'oof_acc': best_entry['oof_val']['acc'],
-        'oof_nll': best_entry['oof_val']['nll'],
-        'oof_errors': best_entry['oof_val']['errors'],
+    best_entry = methods[best_method]
+
+    # Compare against best single calibrated model (e.g., EVA-02-L)
+    best_single_name = None
+    best_single_view = None
+    best_single_res = None
+    for mname, vmap in single_models.items():
+        for vk, sres in vmap.items():
+            if best_single_res is None or (sres['cal_nll'], sres['cal_errors']) < (best_single_res['cal_nll'], best_single_res['cal_errors']):
+                best_single_name = mname
+                best_single_view = vk
+                best_single_res = sres
+
+    best_view_preds = {
+        m: single_preds[m][best_entry['view_map'][m]]
+        for m in model_names
+        if best_entry['view_map'][m] in single_preds[m]
     }
+    jaccard_matrix = compute_pairwise_error_jaccard(best_view_preds, y) if len(best_view_preds) >= 2 else {}
+
+    mcnemar_vs_best_single = None
+    if best_method in best_preds_map and best_single_name and best_single_view:
+        mcnemar_vs_best_single = compute_mcnemar_exact(
+            best_preds_map[best_method],
+            single_preds[best_single_name][best_single_view],
+            y,
+        )
+
+    gate_passed = False
+    delta_nll = None
+    if best_single_res is not None:
+        delta_nll = round(float(best_entry['oof_val']['nll']) - float(best_single_res['cal_nll']), 6)
+        gate_passed = (delta_nll < 0.0)
+
     return {
-        'tta_label': tta_label,
-        'constraints': {
-            'min_weight': round(float(min_weight), 4),
-            'max_weight': round(float(max_weight), 4),
-            'eff_min_weight': round(eff_min, 4),
-            'eff_max_weight': round(eff_max, 4),
-            'min_temp': round(float(min_temp), 3),
-            'max_temp': round(float(max_temp), 3),
-            'cv_folds': int(len(folds) if use_cv else 1),
-        },
-        'temperatures': dict(best_entry['temperatures']),
-        'methods': results,
+        'bundle_name': bundle_name,
+        'n_samples': len(y),
+        'models': model_names,
+        'single_models': single_models,
+        'convnext_preferred_view': conv_pref_view,
+        'methods': methods,
         'best_val_method': best_method,
-        'weights': dict(best_entry['weights']),
+        'best_tta': best_entry['tta_label'],
+        'fusion': best_entry['fusion'],
+        'view_map': best_entry['view_map'],
+        'weights': best_entry['weights'],
+        'temperatures': best_entry['temperatures'],
         'best_oof_val_result': {'method': best_method, **best_entry['oof_val']},
-        'best_val_result': best_val_payload,
-        'best_test_result': {'method': best_method, **best_entry['test']},
+        'best_val_result': {
+            'method': best_method,
+            **best_entry['val'],
+            'oof_acc': best_entry['oof_val']['acc'],
+            'oof_nll': best_entry['oof_val']['nll'],
+            'oof_errors': best_entry['oof_val']['errors'],
+        },
+        'best_test_result': None,
+        'best_single_calibrated': {
+            'model': best_single_name,
+            'view': best_single_view,
+            **(best_single_res or {}),
+        } if best_single_res else None,
+        'delta_nll_vs_best_single': delta_nll,
+        'gate_passed': gate_passed,
+        'pairwise_error_jaccard': jaccard_matrix,
+        'mcnemar_vs_best_single': mcnemar_vs_best_single,
     }
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-    os.replace(tmp, path)
+def _build_frozen_ensemble_config(
+    ckpt_dir: Path,
+    selected_bundle: dict[str, Any],
+    discovered_meta: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    weights = selected_bundle['weights']
+    temps = selected_bundle['temperatures']
+    view_map = selected_bundle['view_map']
+
+    frozen_models: list[dict[str, Any]] = []
+    for short_name, meta in discovered_meta.items():
+        w = float(weights.get(short_name, 0.0))
+        t = float(temps.get(short_name, 1.0))
+        tta_v = view_map.get(short_name, '2v')
+        key = meta['key']
+
+        # Determine which checkpoint(s) Stage 5 should load
+        mode = meta['mode']  # '5fold' | 'full50k' | 'val45k' | 'legacy'
+        checkpoints: list[str] = []
+        if mode == '5fold':
+            checkpoints = [str(ckpt_dir / f'v5_{key}_fold{f}_best.pt') for f in range(5)]
+        elif mode == 'full50k':
+            checkpoints = [str(ckpt_dir / f'v5_{key}_full50k.pt')]
+        elif mode == 'val45k':
+            cand_ckpt = ckpt_dir / f'v5_{key}_best.pt'
+            if not cand_ckpt.is_file() and (ckpt_dir / f'v5_{key}_val_best.pt').is_file():
+                cand_ckpt = ckpt_dir / f'v5_{key}_val_best.pt'
+            checkpoints = [str(cand_ckpt)]
+        elif meta.get('ckpt_path'):
+            checkpoints = [str(meta['ckpt_path'])]
+
+        frozen_models.append({
+            'key': key,
+            'short_name': short_name,
+            'mode': mode,
+            'checkpoints': checkpoints,
+            'eval_image_size': int(meta.get('eval_image_size', 224)),
+            'eval_image_sizes_per_fold': meta.get('eval_image_sizes_per_fold'),
+            'input_norm': meta.get('input_norm'),
+            'variant': meta.get('variant'),
+            'tta_view': tta_v,
+            'temperature': round(t, 4),
+            'weight': round(w, 6),
+            'active': bool(w > 0.0),
+        })
+
+    return {
+        'version': 'v5',
+        'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'source_bundle': selected_bundle['bundle_name'],
+        'best_method': selected_bundle['best_val_method'],
+        'fusion': selected_bundle['fusion'],
+        'oof_nll': selected_bundle['best_oof_val_result']['nll'],
+        'oof_acc': selected_bundle['best_oof_val_result']['acc'],
+        'oof_errors': selected_bundle['best_oof_val_result']['errors'],
+        'oof_total': selected_bundle['best_oof_val_result']['total'],
+        'gate_passed': bool(selected_bundle.get('gate_passed')),
+        'models': frozen_models,
+    }
+
+
+def _discover_v5_and_legacy_caches(
+    ckpt_dir: Path,
+    selected_keys: list[str] | None,
+    source_mode: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """
+    Returns (oof50k_caches, val5k_caches, legacy_caches) keyed by short_name,
+    plus metadata per model.
+    """
+    oof50k: dict[str, dict[str, Any]] = {}
+    val5k: dict[str, dict[str, Any]] = {}
+    legacy: dict[str, dict[str, Any]] = {}
+
+    for spec in MODEL_CATALOG:
+        key = spec['key']
+        if selected_keys is not None and key not in selected_keys:
+            continue
+        short_name = spec['short_name']
+
+        oof_p = ckpt_dir / spec['v5_oof_cache']
+        val_p = ckpt_dir / spec['v5_val_cache']
+        leg_p = ckpt_dir / spec['val_eval_cache']
+
+        if source_mode in ('auto', 'oof50k') and oof_p.is_file():
+            obj = _torch_load(oof_p)
+            views = {}
+            for v in ('1v', '2v'):
+                lg = extract_logits_from_cache(obj, view=v)
+                if lg is not None:
+                    views[v] = lg
+            if views:
+                oof50k[short_name] = {
+                    'spec': spec,
+                    'obj': obj,
+                    'views': views,
+                    'eval_image_size': int(obj.get('eval_image_size', 224)),
+                    'eval_image_sizes_per_fold': obj.get('eval_image_sizes_per_fold'),
+                    'input_norm': obj.get('input_norm'),
+                    'variant': obj.get('variant'),
+                    'cache_path': str(oof_p),
+                }
+
+        if source_mode in ('auto', 'oof50k', 'val5k') and val_p.is_file():
+            obj = _torch_load(val_p)
+            views = {}
+            for v in ('1v', '2v'):
+                lg = extract_logits_from_cache(obj, view=v)
+                if lg is not None:
+                    views[v] = lg
+            if views:
+                full_ckpt = ckpt_dir / spec['v5_full_ckpt']
+                full_hist_p = ckpt_dir / f'v5_{key}_full50k_history.json'
+                eval_sz = int(obj.get('eval_image_size', 224))
+                in_norm = obj.get('input_norm')
+                if full_ckpt.is_file() and full_hist_p.is_file():
+                    try:
+                        fh = json.loads(full_hist_p.read_text(encoding='utf-8'))
+                        if fh.get('final_res'):
+                            eval_sz = int(fh['final_res'])
+                        if fh.get('input_norm') is not None:
+                            in_norm = fh['input_norm']
+                    except Exception:
+                        pass
+                val5k[short_name] = {
+                    'spec': spec,
+                    'obj': obj,
+                    'views': views,
+                    'mode': 'full50k' if full_ckpt.is_file() else 'val45k',
+                    'eval_image_size': eval_sz,
+                    'input_norm': in_norm,
+                    'variant': obj.get('variant'),
+                    'cache_path': str(val_p),
+                }
+
+        if source_mode in ('auto', 'legacy') and leg_p.is_file():
+            obj = _torch_load(leg_p)
+            views = {}
+            for v in ('2v', '8v'):
+                lg = extract_logits_from_cache(obj, view=v)
+                if lg is not None:
+                    views[v] = lg
+            if views:
+                legacy[short_name] = {
+                    'spec': spec,
+                    'obj': obj,
+                    'views': views,
+                    'mode': 'legacy',
+                    'eval_image_size': int(obj.get('eval_image_size', 224)),
+                    'input_norm': obj.get('input_norm'),
+                    'cache_path': str(leg_p),
+                }
+
+    return oof50k, val5k, legacy
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='Leak-free Val-only CIFAR-10 ensemble optimizer (OOF CV + L2 reg)')
+    parser = argparse.ArgumentParser(
+        description='Leak-free Nested 5-Fold CV ensemble optimizer (v5 Spec Section 4.6, NLL-primary)'
+    )
     default_ckpt = (
         '/content/persistent/checkpoints_v4_998'
         if os.path.isdir('/content/persistent/checkpoints_v4_998')
         else './checkpoints_v4_998'
     )
-    parser.add_argument('--ckpt-dir', default=default_ckpt, help='Checkpoint directory containing *_val_eval.pt / *_test_eval.pt')
+    parser.add_argument('--ckpt-dir', default=default_ckpt, help='Checkpoint directory')
     parser.add_argument('--data-dir', default='', help='Optional CIFAR-10 root directory')
     parser.add_argument('--out', default='', help='Output JSON path (default: <ckpt-dir>/ensemble_opt_summary.json)')
+    parser.add_argument('--frozen-out', default='', help='Frozen ensemble config path (default: <ckpt-dir>/v5_frozen_ensemble.json)')
+    parser.add_argument(
+        '--source',
+        default='auto',
+        choices=['auto', 'oof50k', 'val5k', 'legacy'],
+        help='Logit cache source to optimize over (default: auto)',
+    )
+    parser.add_argument('--models', default='all', help='Comma-separated model keys or "all"')
     parser.add_argument('--min-weight', type=float, default=DEFAULT_MIN_WEIGHT, help=f'Minimum model weight floor (default: {DEFAULT_MIN_WEIGHT})')
     parser.add_argument('--max-weight', type=float, default=DEFAULT_MAX_WEIGHT, help=f'Maximum model weight cap (default: {DEFAULT_MAX_WEIGHT})')
     parser.add_argument('--min-temp', type=float, default=DEFAULT_MIN_TEMP, help=f'Minimum temperature bound (default: {DEFAULT_MIN_TEMP})')
     parser.add_argument('--max-temp', type=float, default=DEFAULT_MAX_TEMP, help=f'Maximum temperature bound (default: {DEFAULT_MAX_TEMP})')
-    parser.add_argument('--cv-folds', type=int, default=DEFAULT_CV_FOLDS, help=f'Stratified K-fold CV count on Val (default: {DEFAULT_CV_FOLDS})')
+    parser.add_argument('--reg-lambda', type=float, default=DEFAULT_REG_LAMBDA, help=f'L2 uniform weight penalty (default: {DEFAULT_REG_LAMBDA})')
+    parser.add_argument('--cv-folds', type=int, default=DEFAULT_CV_FOLDS, help=f'Stratified K-fold CV count (default: {DEFAULT_CV_FOLDS})')
+    parser.add_argument(
+        '--eval-test',
+        action='store_true',
+        default=False,
+        help='Explicitly evaluate frozen parameters on Test caches (DISABLED by default to prevent test leakage)',
+    )
     args = parser.parse_args()
 
     if not (0.0 <= args.min_weight <= args.max_weight <= 1.0):
         raise ValueError(f'Invalid weight bounds: min={args.min_weight}, max={args.max_weight}')
-    if not (0.1 <= args.min_temp <= args.max_temp):
+    if not (0.05 <= args.min_temp <= args.max_temp):
         raise ValueError(f'Invalid temp bounds: min={args.min_temp}, max={args.max_temp}')
     if args.cv_folds < 2:
         raise ValueError(f'--cv-folds must be >= 2 (got {args.cv_folds})')
-
-    import torch
 
     ckpt_dir = Path(args.ckpt_dir)
     if not ckpt_dir.is_dir():
         raise FileNotFoundError(f'Checkpoint directory not found: {ckpt_dir}')
 
+    selected_keys: list[str] | None = None
+    if args.models and args.models.strip().lower() != 'all':
+        selected_keys = [m.strip().lower() for m in args.models.split(',') if m.strip()]
+        invalid = [k for k in selected_keys if k not in _BY_KEY]
+        if invalid:
+            raise ValueError(f'Unknown model keys: {invalid}. Choose from {list(_BY_KEY.keys())}')
+
     batches_dir = _find_cifar10_batches_dir(args.data_dir)
     if batches_dir is None:
         raise FileNotFoundError('CIFAR-10 cifar-10-batches-py directory not found. Pass --data-dir.')
-    y_valid, y_test = _load_cifar10_targets_py(batches_dir)
+    y_all, valid_idx = _load_cifar10_train_targets_and_val_idx(batches_dir)
+    y_valid = [y_all[i] for i in valid_idx]
 
-    model_names: list[str] = []
-    val_tta2_list: list[Any] = []
-    val_tta8_list: list[Any] = []
-    test_tta2_list: list[Any] = []
-    test_tta8_list: list[Any] = []
-    used_test_sources: dict[str, str] = {}
+    oof50k, val5k, legacy = _discover_v5_and_legacy_caches(ckpt_dir, selected_keys, args.source)
 
-    def _torch_load(path: Path):
-        try:
-            return torch.load(path, map_location='cpu', weights_only=False)
-        except TypeError:
-            return torch.load(path, map_location='cpu')
+    oof50k_summary = None
+    val5k_summary = None
+    legacy_summary = None
+    selected_bundle = None
+    discovered_meta: dict[str, dict[str, Any]] = {}
 
-    for spec in MODEL_CATALOG:
-        val_cache = ckpt_dir / spec['val_eval_cache']
-        test_cache = ckpt_dir / spec['test_eval_cache']
-        val_test_cache = ckpt_dir / spec['val_test_eval_cache']
-        chosen_test = test_cache if test_cache.is_file() else (val_test_cache if val_test_cache.is_file() else None)
-        if not val_cache.is_file() or chosen_test is None:
-            continue
-
-        v_obj = _torch_load(val_cache)
-        t_obj = _torch_load(chosen_test)
-        if 'tta_probs' not in v_obj or 'tta_probs' not in t_obj:
-            continue
-
-        model_names.append(spec['short_name'])
-        val_tta8_list.append(v_obj['tta_probs'])
-        test_tta8_list.append(t_obj['tta_probs'])
-        if 'tta2_probs' in v_obj and 'tta2_probs' in t_obj:
-            val_tta2_list.append(v_obj['tta2_probs'])
-            test_tta2_list.append(t_obj['tta2_probs'])
-        used_test_sources[spec['short_name']] = chosen_test.name
-
-    if not model_names:
-        raise RuntimeError(f'No matching *_val_eval.pt + *_test_eval.pt pairs found in {ckpt_dir}')
-
-    opt_8v = optimize_with_torch(
-        val_tta8_list, y_valid, test_tta8_list, y_test, model_names, '8-View Multi-Scale TTA',
-        min_weight=args.min_weight, max_weight=args.max_weight,
-        min_temp=args.min_temp, max_temp=args.max_temp, cv_folds=args.cv_folds,
-    )
-    by_tta: dict[str, Any] = {'8-View Multi-Scale TTA': opt_8v}
-    if len(val_tta2_list) == len(model_names):
-        by_tta['2-View HFlip TTA'] = optimize_with_torch(
-            val_tta2_list, y_valid, test_tta2_list, y_test, model_names, '2-View HFlip TTA',
-            min_weight=args.min_weight, max_weight=args.max_weight,
-            min_temp=args.min_temp, max_temp=args.max_temp, cv_folds=args.cv_folds,
+    # 1. Pure 50k OOF Nested CV if at least 1 5-fold model exists
+    if oof50k and args.source in ('auto', 'oof50k'):
+        oof_logits_by_view = {m: info['views'] for m, info in oof50k.items()}
+        oof_meta_flags = {m: {'is_vit': info['spec']['is_vit']} for m, info in oof50k.items()}
+        oof50k_summary = _optimize_logit_bundle(
+            oof_logits_by_view,
+            oof_meta_flags,
+            y_all,
+            bundle_name='oof50k',
+            min_weight=args.min_weight,
+            max_weight=args.max_weight,
+            min_temp=args.min_temp,
+            max_temp=args.max_temp,
+            reg_lambda=args.reg_lambda,
+            cv_folds=args.cv_folds,
         )
 
-    best_tta_key = min(
-        by_tta.keys(),
-        key=lambda k: _select_score_key(
-            by_tta[k]['best_val_result'].get('oof_acc', by_tta[k]['best_val_result']['acc']),
-            by_tta[k]['best_val_result'].get('oof_nll', by_tta[k]['best_val_result']['nll']),
-            by_tta[k]['best_val_result']['acc'],
-            by_tta[k]['best_val_result']['nll'],
-            list(by_tta[k]['weights'].values()),
-        ),
-    )
-    overall_best = by_tta[best_tta_key]
+    # 2. Mixed 50k OOF (sliced leak-free at valid_idx) + 5k Val logits (for non-5-fold models)
+    if args.source in ('auto', 'val5k') and (val5k or oof50k):
+        aligned_logits: dict[str, dict[str, Any]] = {}
+        aligned_flags: dict[str, dict[str, Any]] = {}
+        aligned_meta: dict[str, dict[str, Any]] = {}
+        for spec in MODEL_CATALOG:
+            sname = spec['short_name']
+            if sname in oof50k:
+                # 5-fold OOF sliced at valid_idx has zero leakage (sample i was OOF in its fold)
+                sliced_views = {}
+                for vk, arr in oof50k[sname]['views'].items():
+                    if np is not None and isinstance(arr, np.ndarray):
+                        sliced_views[vk] = arr[valid_idx]
+                    else:
+                        sliced_views[vk] = [arr[i] for i in valid_idx]
+                aligned_logits[sname] = sliced_views
+                aligned_flags[sname] = {'is_vit': spec['is_vit']}
+                aligned_meta[sname] = {
+                    'key': spec['key'],
+                    'mode': '5fold',
+                    'eval_image_size': oof50k[sname]['eval_image_size'],
+                    'eval_image_sizes_per_fold': oof50k[sname].get('eval_image_sizes_per_fold'),
+                    'input_norm': oof50k[sname]['input_norm'],
+                    'variant': oof50k[sname].get('variant'),
+                }
+            elif sname in val5k:
+                aligned_logits[sname] = val5k[sname]['views']
+                aligned_flags[sname] = {'is_vit': spec['is_vit']}
+                aligned_meta[sname] = {
+                    'key': spec['key'],
+                    'mode': val5k[sname]['mode'],
+                    'eval_image_size': val5k[sname]['eval_image_size'],
+                    'input_norm': val5k[sname]['input_norm'],
+                    'variant': val5k[sname].get('variant'),
+                }
 
-    summary = {
-        'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        'models': model_names,
-        'test_eval_sources': used_test_sources,
-        'constraints': overall_best['constraints'],
-        'best_tta': best_tta_key,
-        'weights': overall_best['weights'],
-        'temperatures': overall_best['temperatures'],
-        'best_oof_val_result': overall_best['best_oof_val_result'],
-        'best_val_result': overall_best['best_val_result'],
-        'best_test_result': overall_best['best_test_result'],
-        'by_tta': by_tta,
+        if aligned_logits:
+            # Prefer full 50k OOF bundle if ALL found models have 50k OOF caches
+            all_have_oof = bool(oof50k) and (set(aligned_logits.keys()) == set(oof50k.keys()))
+            if not all_have_oof:
+                val5k_summary = _optimize_logit_bundle(
+                    aligned_logits,
+                    aligned_flags,
+                    y_valid,
+                    bundle_name='val5k_aligned',
+                    min_weight=args.min_weight,
+                    max_weight=args.max_weight,
+                    min_temp=args.min_temp,
+                    max_temp=args.max_temp,
+                    reg_lambda=args.reg_lambda,
+                    cv_folds=args.cv_folds,
+                )
+            discovered_meta = aligned_meta
+
+    if oof50k_summary is not None and val5k_summary is None:
+        selected_bundle = oof50k_summary
+        for sname, info in oof50k.items():
+            discovered_meta[sname] = {
+                'key': info['spec']['key'],
+                'mode': '5fold',
+                'eval_image_size': info['eval_image_size'],
+                'eval_image_sizes_per_fold': info.get('eval_image_sizes_per_fold'),
+                'input_norm': info['input_norm'],
+                'variant': info.get('variant'),
+            }
+    elif val5k_summary is not None:
+        selected_bundle = val5k_summary
+    elif legacy and args.source in ('auto', 'legacy'):
+        leg_logits = {m: info['views'] for m, info in legacy.items()}
+        leg_flags = {m: {'is_vit': info['spec']['is_vit']} for m, info in legacy.items()}
+        legacy_summary = _optimize_logit_bundle(
+            leg_logits,
+            leg_flags,
+            y_valid,
+            bundle_name='legacy_val5k',
+            min_weight=args.min_weight,
+            max_weight=args.max_weight,
+            min_temp=args.min_temp,
+            max_temp=args.max_temp,
+            reg_lambda=args.reg_lambda,
+            cv_folds=args.cv_folds,
+        )
+        selected_bundle = legacy_summary
+        for sname, info in legacy.items():
+            discovered_meta[sname] = {
+                'key': info['spec']['key'],
+                'mode': 'legacy',
+                'eval_image_size': info['eval_image_size'],
+                'input_norm': info['input_norm'],
+            }
+
+    if selected_bundle is None:
+        raise RuntimeError(f'No compatible v5 or legacy logit/eval caches found in {ckpt_dir}')
+
+    # Group methods by TTA label for web dashboard backward compatibility (`by_tta`)
+    by_tta: dict[str, Any] = {}
+    for m_name, m_entry in selected_bundle['methods'].items():
+        t_lbl = m_entry['tta_label']
+        bucket = by_tta.setdefault(t_lbl, {'tta_label': t_lbl, 'methods': {}, 'weights': {}, 'temperatures': {}})
+        bucket['methods'][m_name] = m_entry
+        if m_name == selected_bundle['best_val_method']:
+            bucket['weights'] = selected_bundle['weights']
+            bucket['temperatures'] = selected_bundle['temperatures']
+
+    # Optional explicit Test evaluation ONLY when --eval-test is passed
+    best_test_result = None
+    if args.eval_test:
+        y_test = _load_cifar10_test_targets(batches_dir)
+        test_logits_by_model: dict[str, Any] = {}
+        ok_test = True
+        for sname in selected_bundle['models']:
+            spec = next(s for s in MODEL_CATALOG if s['short_name'] == sname)
+            view_k = selected_bundle['view_map'][sname]
+            t_candidates = [
+                ckpt_dir / spec['v5_test_cache'],
+                ckpt_dir / spec['test_eval_cache'],
+                ckpt_dir / spec['val_test_eval_cache'],
+            ]
+            t_path = next((p for p in t_candidates if p.is_file()), None)
+            if t_path is None:
+                ok_test = False
+                break
+            t_obj = _torch_load(t_path)
+            lg = extract_logits_from_cache(t_obj, view=view_k)
+            if lg is None:
+                ok_test = False
+                break
+            test_logits_by_model[sname] = lg
+
+        if ok_test and test_logits_by_model:
+            w_list = [selected_bundle['weights'][m] for m in selected_bundle['models']]
+            t_map = selected_bundle['temperatures']
+            t_lps = [
+                _log_softmax_mat_py(_to_2d_float_lists(test_logits_by_model[m]), temp=t_map[m])
+                for m in selected_bundle['models']
+            ]
+            comb_test = _combine_logprobs_py(t_lps, w_list, fusion=selected_bundle['fusion'])
+            t_nll, t_acc, t_err, _ = _eval_logprobs_metrics_py(comb_test, y_test)
+            best_test_result = {
+                'method': selected_bundle['best_val_method'],
+                'nll': float(t_nll),
+                'acc': float(t_acc),
+                'errors': int(t_err),
+                'total': len(y_test),
+            }
+            selected_bundle['methods'][selected_bundle['best_val_method']]['test'] = dict(best_test_result)
+
+    frozen_cfg = _build_frozen_ensemble_config(ckpt_dir, selected_bundle, discovered_meta)
+    frozen_path = Path(args.frozen_out) if args.frozen_out else (ckpt_dir / 'v5_frozen_ensemble.json')
+    out_path = Path(args.out) if args.out else (ckpt_dir / 'ensemble_opt_summary.json')
+
+    constraints = {
+        'min_weight': round(float(args.min_weight), 4),
+        'max_weight': round(float(args.max_weight), 4),
+        'min_temp': round(float(args.min_temp), 3),
+        'max_temp': round(float(args.max_temp), 3),
+        'reg_lambda': float(args.reg_lambda),
+        'cv_folds': int(args.cv_folds),
+        'cv_seed': CV_SEED,
     }
 
-    out_path = Path(args.out) if args.out else (ckpt_dir / 'ensemble_opt_summary.json')
+    summary = {
+        'version': 'v5',
+        'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'source_bundle': selected_bundle['bundle_name'],
+        'test_sealed': not bool(args.eval_test),
+        'models': selected_bundle['models'],
+        'constraints': constraints,
+        'best_tta': selected_bundle['best_tta'],
+        'best_val_method': selected_bundle['best_val_method'],
+        'fusion': selected_bundle['fusion'],
+        'view_map': selected_bundle['view_map'],
+        'weights': selected_bundle['weights'],
+        'temperatures': selected_bundle['temperatures'],
+        'best_oof_val_result': selected_bundle['best_oof_val_result'],
+        'best_val_result': selected_bundle['best_val_result'],
+        'best_test_result': best_test_result,
+        'best_single_calibrated': selected_bundle['best_single_calibrated'],
+        'delta_nll_vs_best_single': selected_bundle['delta_nll_vs_best_single'],
+        'gate_passed': selected_bundle['gate_passed'],
+        'convnext_preferred_view': selected_bundle['convnext_preferred_view'],
+        'single_models': selected_bundle['single_models'],
+        'pairwise_error_jaccard': selected_bundle['pairwise_error_jaccard'],
+        'mcnemar_vs_best_single': selected_bundle['mcnemar_vs_best_single'],
+        'oof50k_summary': oof50k_summary,
+        'val5k_aligned_summary': val5k_summary,
+        'by_tta': by_tta,
+        'frozen_config_path': str(frozen_path),
+    }
+
+    def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + '.tmp')
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        os.replace(tmp, path)
+
+    _atomic_write_json(frozen_path, frozen_cfg)
     _atomic_write_json(out_path, summary)
 
-    vo = overall_best['best_oof_val_result']
-    vt = overall_best['best_val_result']
-    tt = overall_best['best_test_result']
-    print(f"[Ensemble Opt OK] Models={model_names} | Selected={tt['method']} | Constraints={summary['constraints']}")
-    print(f"  Weights     : {summary['weights']}")
-    print(f"  Temperatures: {summary['temperatures']}")
-    print(f"  OOF Val     : {vo['acc']*100:.2f}% (err={vo['errors']}/{vo['total']}, NLL={vo['nll']:.4f})")
-    print(f"  Full Val    : {vt['acc']*100:.2f}% (err={vt['errors']}/{vt['total']}, NLL={vt['nll']:.4f})")
-    print(f"  Test        : {tt['acc']*100:.2f}% (err={tt['errors']}/{tt['total']}, NLL={tt['nll']:.4f})")
-    print(f"  Saved       : {out_path}")
+    vo = selected_bundle['best_oof_val_result']
+    print(f"[Ensemble Opt v5 OK] Source={selected_bundle['bundle_name']} | Models={selected_bundle['models']} | Fusion={selected_bundle['fusion']}")
+    print(f"  Method      : {selected_bundle['best_val_method']}")
+    print(f"  View Map    : {selected_bundle['view_map']}")
+    print(f"  Weights     : {selected_bundle['weights']}")
+    print(f"  Temperatures: {selected_bundle['temperatures']}")
+    print(f"  OOF/Val     : NLL={vo['nll']:.5f} | Acc={vo['acc']*100:.2f}% | Err={vo['errors']}/{vo['total']}")
+    if selected_bundle['best_single_calibrated']:
+        bs = selected_bundle['best_single_calibrated']
+        print(f"  Best Single : {bs['model']} ({bs['view']}) Cal NLL={bs['cal_nll']:.5f} | Delta={selected_bundle['delta_nll_vs_best_single']:+.5f} | Gate={selected_bundle['gate_passed']}")
+    if best_test_result is not None:
+        print(f"  Test (EXPLICIT): {best_test_result['acc']*100:.2f}% (err={best_test_result['errors']}/{best_test_result['total']}, NLL={best_test_result['nll']:.5f})")
+    else:
+        print('  Test        : SEALED (Zero Test Leakage — evaluate once in Stage 5)')
+    print(f"  FrozenCfg   : {frozen_path}")
+    print(f"  Summary     : {out_path}")
     return 0
 
 

@@ -660,10 +660,10 @@ h2 {
   text-overflow: ellipsis;
 }
 
-/* 4-Model Compact Strip */
+/* 5-Model Compact Strip */
 .model-mini-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
   flex-shrink: 0;
 }
@@ -767,6 +767,7 @@ h2 {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  margin-bottom: 6px;
 }
 
 .node-select-wrap {

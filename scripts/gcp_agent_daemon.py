@@ -94,6 +94,12 @@ def _sync_local_dir_to_store(local_dir: Path, store: ArtifactStore) -> list[str]
         ('final_summary.json', 'application/json; charset=utf-8'),
         ('train_status.json', 'application/json; charset=utf-8'),
         ('ensemble_opt_summary.json', 'application/json; charset=utf-8'),
+        ('v5_frozen_ensemble.json', 'application/json; charset=utf-8'),
+        ('v5_stage5_test_report.json', 'application/json; charset=utf-8'),
+        ('stage0_report.json', 'application/json; charset=utf-8'),
+        ('stage1_report.json', 'application/json; charset=utf-8'),
+        ('stage2_report.json', 'application/json; charset=utf-8'),
+        ('stage3_report.json', 'application/json; charset=utf-8'),
         ('train.log', 'text/plain; charset=utf-8'),
     ]
     for fn, ctype in single_files:
@@ -104,7 +110,7 @@ def _sync_local_dir_to_store(local_dir: Path, store: ArtifactStore) -> list[str]
 
     metrics_dir = local_dir / 'metrics'
     if metrics_dir.is_dir():
-        for p in sorted(metrics_dir.glob('*_val_history.json')):
+        for p in sorted(metrics_dir.glob('*_history.json')):
             rel = f'metrics/{p.name}'
             store.write_bytes(rel, p.read_bytes(), content_type='application/json; charset=utf-8')
             synced.append(rel)
@@ -129,14 +135,20 @@ def _run_remote_optimize_ensemble(
     cli_flags: list[str] = []
     if isinstance(opt_params, dict):
         for key, flag, cast_fn in (
+            ('source', '--source', str),
+            ('models', '--models', str),
             ('min_weight', '--min-weight', float),
             ('max_weight', '--max-weight', float),
             ('min_temp', '--min-temp', float),
             ('max_temp', '--max-temp', float),
+            ('reg_lambda', '--reg-lambda', float),
             ('cv_folds', '--cv-folds', int),
         ):
-            if key in opt_params and opt_params[key] is not None:
-                cli_flags.extend([flag, str(cast_fn(opt_params[key]))])
+            if key in opt_params and opt_params[key] is not None and str(opt_params[key]).strip() != '':
+                val = opt_params[key]
+                if key == 'models' and isinstance(val, list):
+                    val = ','.join(str(m) for m in val)
+                cli_flags.extend([flag, str(cast_fn(val))])
 
     raw_bytes = OPT_SCRIPT.read_bytes()
     encoded = base64.b64encode(zlib.compress(raw_bytes, level=9)).decode('ascii')
@@ -165,11 +177,17 @@ sum_path = os.path.join(ckpt_dir, 'ensemble_opt_summary.json')
 if os.path.isfile(sum_path):
     with open(sum_path, 'r', encoding='utf-8') as f:
         summary = json.load(f)
+frozen_cfg = None
+frozen_path = os.path.join(ckpt_dir, 'v5_frozen_ensemble.json')
+if os.path.isfile(frozen_path):
+    with open(frozen_path, 'r', encoding='utf-8') as f:
+        frozen_cfg = json.load(f)
 print({jrr.REMOTE_EXEC_MARKER!r} + json.dumps({{
     'returncode': proc.returncode,
     'stdout': proc.stdout[-2000:],
     'stderr': proc.stderr[-2000:],
     'summary': summary,
+    'frozen_config': frozen_cfg,
 }}, ensure_ascii=False))
 """
     res = client.execute_json(code, exec_timeout=210)
@@ -494,7 +512,16 @@ class GcpAgentDaemon:
             if req_node:
                 self.store.update_config({'gpu_node': req_node})
 
-            allow_launch = action in ('start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts')
+            stage_action_map = {
+                'run_stage0': '0',
+                'run_stage1': '1',
+                'run_stage2': '2',
+                'run_stage3': '3',
+                'run_stage4': '4',
+                'run_stage5': '5',
+            }
+            train_actions = ('start_phase1', 'start_phase2', 'retrain_models', *stage_action_map.keys())
+            allow_launch = action in (*train_actions, 'optimize_ensemble', 'pull_artifacts')
             client = self.get_client(allow_launch_tunnel=allow_launch, requested_node=req_node)
             if client is None:
                 raise RuntimeError('Active Jupyter tunnel unavailable on gpu.aimpast.com')
@@ -515,26 +542,58 @@ class GcpAgentDaemon:
                     (self.output_dir / 'ensemble_opt_summary.json').write_text(
                         json.dumps(summary, indent=2, ensure_ascii=False) + '\n', encoding='utf-8'
                     )
+                frozen_cfg = res.get('frozen_config')
+                if isinstance(frozen_cfg, dict):
+                    self.store.write_json('v5_frozen_ensemble.json', frozen_cfg)
+                    (self.output_dir / 'v5_frozen_ensemble.json').write_text(
+                        json.dumps(frozen_cfg, indent=2, ensure_ascii=False) + '\n', encoding='utf-8'
+                    )
                 rep = self.run_analysis_and_save()
                 cmd['status'] = 'completed'
                 cmd['result'] = f"ensemble optimized; next={rep.get('recommended_action')}"
                 self.store.update_command(cmd)
                 return
 
-            if action in ('start_phase1', 'start_phase2', 'retrain_models'):
+            if action in train_actions:
                 models = params.get('models')
-                models_arg = ','.join(models) if isinstance(models, list) and models else 'all'
+                models_arg = ','.join(models) if isinstance(models, list) and models else (str(models) if models else 'all')
                 phase1_only = (action == 'start_phase1') or bool(params.get('phase1_only', False))
                 force_retrain = bool(params.get('force_retrain', False))
                 if action == 'retrain_models' and 'force_retrain' not in params:
                     force_retrain = True
 
+                default_stage = stage_action_map.get(action)
+                if not default_stage:
+                    default_stage = '1' if action == 'start_phase1' else '4'
+                stage_val = str(params.get('stage') or default_stage).strip()
+                confirm_final_test = bool(params.get('confirm_final_test', False))
+                if stage_val == '5' and not confirm_final_test:
+                    raise ValueError('run_stage5 / stage=5 requires confirm_final_test=True')
+
+                folds_raw = params.get('folds')
+                folds_arg = ','.join(str(f) for f in folds_raw) if isinstance(folds_raw, list) else str(folds_raw or '')
+                cv_raw = params.get('cv_models')
+                cv_arg = ','.join(str(m) for m in cv_raw) if isinstance(cv_raw, list) else str(cv_raw or '')
+
                 run_args = argparse.Namespace(
                     script=str(TRAIN_SCRIPT),
                     no_deploy=False,
+                    stage=stage_val,
                     phase1_only=phase1_only,
                     models=models_arg,
+                    cv_models=cv_arg,
+                    folds=folds_arg,
+                    no_fold_perturb=bool(params.get('no_fold_perturb', False)),
+                    unified_224=bool(params.get('unified_224', False)),
+                    convnext_final_size=params.get('convnext_final_size'),
+                    norm_mode=str(params.get('norm_mode', '')),
+                    stage0_resolutions=str(params.get('stage0_resolutions', '')),
+                    effective_batch_size=params.get('effective_batch_size'),
+                    clean_tail_epochs=params.get('clean_tail_epochs'),
+                    p_mix=params.get('p_mix'),
                     force_retrain=force_retrain,
+                    confirm_final_test=confirm_final_test,
+                    allow_rerun_stage5=bool(params.get('allow_rerun_stage5', False)),
                     data_dir=str(params.get('data_dir', '')),
                     dry_run=bool(params.get('dry_run', False)),
                     remote_gcs_bucket='',
@@ -543,7 +602,7 @@ class GcpAgentDaemon:
                 )
                 res = jrr.start_remote_training(client, run_args)
                 cmd['status'] = 'completed'
-                cmd['result'] = f"status={res.get('status')} pid={res.get('pid')}"
+                cmd['result'] = f"stage={stage_val} status={res.get('status')} pid={res.get('pid')}"
                 self.store.update_command(cmd)
                 return
 

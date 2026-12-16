@@ -11,9 +11,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT_ID="${GCP_PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
 REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${CLOUD_RUN_SERVICE:-cifar10-hub}"
-GCS_BUCKET="${GCS_BUCKET:-gs://your-unique-cifar10-bucket/runs/v4_998}"
+GCS_BUCKET="${GCS_BUCKET:-}"
 GEMINI_API_KEY="${GEMINI_API_KEY:-}"
-GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
+GEMINI_MODEL="${GEMINI_MODEL:-}"
 DASHBOARD_API_KEY="${DASHBOARD_API_KEY:-}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
@@ -21,20 +21,42 @@ if [[ -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
-PRESERVED_KEY=0
-if [[ -z "${DASHBOARD_API_KEY}" ]]; then
-  EXISTING_KEY="$(
-    gcloud run services describe "${SERVICE_NAME}" \
-      --project="${PROJECT_ID}" \
-      --region="${REGION}" \
-      --format='json' 2>/dev/null \
-    | python3 -c "import sys, json
+EXISTING_SERVICE_JSON="$(
+  gcloud run services describe "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --format='json' 2>/dev/null || true
+)"
+
+get_existing_env() {
+  local var_name="$1"
+  if [[ -z "${EXISTING_SERVICE_JSON}" ]]; then
+    return 0
+  fi
+  python3 -c 'import sys, json
+target = sys.argv[1]
 s = sys.stdin.read().strip()
 d = json.loads(s) if s else {}
-c = (d.get('spec', {}).get('template', {}).get('spec', {}).get('containers') or d.get('template', {}).get('containers') or [{}])[0]
-envs = c.get('env') or []
-print(next((e.get('value', '') for e in envs if e.get('name') == 'DASHBOARD_API_KEY' and e.get('value')), ''))" 2>/dev/null || true
-  )"
+c = (d.get("spec", {}).get("template", {}).get("spec", {}).get("containers") or d.get("template", {}).get("containers") or [{}])[0]
+envs = c.get("env") or []
+print(next((e.get("value", "") for e in envs if e.get("name") == target and e.get("value")), ""))' "$var_name" <<<"${EXISTING_SERVICE_JSON}" 2>/dev/null || true
+}
+
+if [[ -z "${GCS_BUCKET}" ]]; then
+  GCS_BUCKET="$(get_existing_env "GCS_BUCKET")"
+  GCS_BUCKET="${GCS_BUCKET:-gs://your-unique-cifar10-bucket/runs/v4_998}"
+fi
+if [[ -z "${GEMINI_API_KEY}" ]]; then
+  GEMINI_API_KEY="$(get_existing_env "GEMINI_API_KEY")"
+fi
+if [[ -z "${GEMINI_MODEL}" ]]; then
+  GEMINI_MODEL="$(get_existing_env "GEMINI_MODEL")"
+  GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
+fi
+
+PRESERVED_KEY=0
+if [[ -z "${DASHBOARD_API_KEY}" ]]; then
+  EXISTING_KEY="$(get_existing_env "DASHBOARD_API_KEY")"
   if [[ -n "${EXISTING_KEY}" ]]; then
     DASHBOARD_API_KEY="${EXISTING_KEY}"
     GENERATED_KEY=0

@@ -50,6 +50,12 @@ ALLOWED_COMMAND_ACTIONS = frozenset({
     'start_phase1',
     'start_phase2',
     'retrain_models',
+    'run_stage0',
+    'run_stage1',
+    'run_stage2',
+    'run_stage3',
+    'run_stage4',
+    'run_stage5',
     'optimize_ensemble',
     'run_analysis',
     'pull_artifacts',
@@ -192,10 +198,18 @@ class ArtifactStore:
         train_status = self.read_json('train_status.json') or (live_status.get('train_status') or {})
         final_summary = self.read_json('final_summary.json') or (live_status.get('final_summary') or {})
         ensemble_opt = self.read_json('ensemble_opt_summary.json') or {}
+        v5_frozen = self.read_json('v5_frozen_ensemble.json') or {}
+        v5_stage5_report = self.read_json('v5_stage5_test_report.json') or {}
+
+        stage_reports: dict[str, Any] = {}
+        for idx in ('0', '1', '2', '3'):
+            rep = self.read_json(f'stage{idx}_report.json')
+            if isinstance(rep, dict):
+                stage_reports[f'stage{idx}'] = rep
 
         val_histories: dict[str, Any] = {}
         for rel in self.list_prefix('metrics'):
-            if rel.endswith('_val_history.json'):
+            if rel.endswith('_history.json'):
                 data = self.read_json(rel)
                 if isinstance(data, dict):
                     val_histories[os.path.basename(rel)] = data
@@ -216,6 +230,9 @@ class ArtifactStore:
             'train_status': train_status,
             'final_summary': final_summary,
             'ensemble_opt_summary': ensemble_opt,
+            'v5_frozen_ensemble': v5_frozen,
+            'v5_stage5_report': v5_stage5_report,
+            'stage_reports': stage_reports,
             'val_histories': val_histories,
             'plots': plots,
             'log_tail': log_tail,
@@ -267,6 +284,8 @@ class ArtifactStore:
         if action not in ALLOWED_COMMAND_ACTIONS:
             raise ValueError(f'Unsupported action {action!r}; expected one of {sorted(ALLOWED_COMMAND_ACTIONS)}')
         clean_params = dict(params or {})
+        if (action == 'run_stage5' or str(clean_params.get('stage', '')) == '5') and not bool(clean_params.get('confirm_final_test')):
+            raise ValueError('Stage 5 Test evaluation requires params.confirm_final_test=True')
         if 'gpu_node' in clean_params:
             clean_params['gpu_node'] = normalize_gpu_node(clean_params['gpu_node'])
         now = datetime.datetime.now(datetime.timezone.utc)

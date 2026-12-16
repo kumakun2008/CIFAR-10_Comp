@@ -157,8 +157,9 @@
                 <label class="force-check"><input type="checkbox" id="chk-force-retrain" /> キャッシュ無視で再学習</label>
               </div>
               <div class="checkbox-group" role="group" aria-label="対象モデル選択">
-                <label><input type="checkbox" name="target-model" value="dinov2" checked /> DINOv2-L</label>
                 <label><input type="checkbox" name="target-model" value="eva02" checked /> EVA-02-L</label>
+                <label><input type="checkbox" name="target-model" value="dinov3" checked /> DINOv3-L</label>
+                <label><input type="checkbox" name="target-model" value="dinov2" /> DINOv2-L</label>
                 <label><input type="checkbox" name="target-model" value="siglip2" checked /> SigLIP2-SO400M</label>
                 <label><input type="checkbox" name="target-model" value="convnext" checked /> ConvNeXt-L</label>
               </div>
@@ -176,11 +177,25 @@
                 <button id="btn-switch-node" class="btn btn-secondary btn-compact" type="button">ノード切替</button>
                 <button id="btn-self-update" class="btn btn-secondary btn-compact" type="button" title="cifar10-controller で git pull とデーモン自動再起動を実行">Daemon更新</button>
               </div>
+              <div class="node-row">
+                <label class="node-select-wrap" for="select-v5-stage">
+                  <span class="node-select-label">v5 段階</span>
+                  <select id="select-v5-stage" aria-label="v5 実験ステージ選択">
+                    <option value="run_stage0">Stage 0: 解像度 &amp; TTA 検証 (学習なし)</option>
+                    <option value="run_stage1" selected>Stage 1: 新レシピ検証 (45k/5k)</option>
+                    <option value="run_stage2">Stage 2: DINOv3 導入 &amp; Jaccard 検証</option>
+                    <option value="run_stage3">Stage 3: EVA-02 5-Fold Stratified CV</option>
+                    <option value="run_stage4">Stage 4: OOF/50k 学習 &amp; 重み凍結</option>
+                    <option value="run_stage5">Stage 5: 封印済み Test 1 回評価 (要確認)</option>
+                  </select>
+                </label>
+                <button id="btn-run-stage" class="btn btn-primary btn-compact" type="button">Stage実行</button>
+              </div>
               <div class="action-grid">
-                <button type="button" id="btn-start-phase2" class="btn btn-primary">Phase 2 (50k) 実行</button>
-                <button type="button" id="btn-optimize-ensemble" class="btn btn-secondary">Val重み最適化</button>
+                <button type="button" id="btn-start-phase2" class="btn btn-secondary">Stage 4 (50k凍結)</button>
+                <button type="button" id="btn-optimize-ensemble" class="btn btn-secondary">Nested-CV最適化</button>
                 <button type="button" id="btn-retrain-models" class="btn btn-secondary">選択モデル再学習</button>
-                <button type="button" id="btn-start-phase1" class="btn btn-secondary">Phase 1 のみ実行</button>
+                <button type="button" id="btn-start-phase1" class="btn btn-secondary">Stage 1 のみ実行</button>
                 <button type="button" id="btn-pull-artifacts" class="btn btn-secondary">結果を回収/同期</button>
                 <button type="button" id="btn-stop-training" class="btn btn-danger">学習を安全停止</button>
               </div>
@@ -278,7 +293,7 @@
               <div class="card-head-compact">
                 <div>
                   <h2>Validation 推移曲線</h2>
-                  <span class="sheet-sub">4モデル エポック収束比較</span>
+                  <span class="sheet-sub">v5 / 5モデル エポック収束比較</span>
                 </div>
                 <div class="segmented" role="group" aria-label="グラフ指標切替">
                   <button type="button" id="btn-chart-acc" class="seg-btn active" aria-pressed="true">Val Acc %</button>
@@ -293,7 +308,7 @@
               <div class="card-head-compact">
                 <div>
                   <h2>アンサンブル手法別比較</h2>
-                  <span class="sheet-sub">2-View / 8-View TTA × 確率平均 / PoE + Val-Opt</span>
+                  <span class="sheet-sub">2-View / 1-View / 8-View TTA × PoE / 確率平均 + Nested-CV</span>
                 </div>
               </div>
               <div class="table-scroll">

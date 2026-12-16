@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any
 
 MODEL_CANONICAL_NAMES: dict[str, tuple[str, str]] = {
+    'dinov3': ('dinov3', 'DINOv3-L'),
     'dinov2': ('dinov2', 'DINOv2-L'),
     'eva02': ('eva02', 'EVA-02-L'),
     'eva-02': ('eva02', 'EVA-02-L'),
@@ -29,7 +30,7 @@ MODEL_CANONICAL_NAMES: dict[str, tuple[str, str]] = {
 
 _INTRA_EPOCH_RE = re.compile(
     r'\[(?P<model>[^\]]+?)\s+Ep\s+(?P<ep>\d+)/(?P<total_ep>\d+)'
-    r'(?:\s+(?P<stage>LP))?\s*\((?P<res>\d+)px\)\]\s+'
+    r'(?:\s+(?P<stage>LP|FT|Clean-Tail))?\s*\((?P<res>\d+)px\)\]\s+'
     r'(?P<step>\d+)/(?P<total_steps>\d+)\s+\((?P<pct>\d+)%\)\s+\|\s+'
     r'loss=(?P<loss>[0-9.]+)\s+\|\s+acc=(?P<acc>[0-9.]+)%'
 )
@@ -50,16 +51,16 @@ _VAL_LINE_RE = re.compile(
     r'Val\.\s*Acc\s*\((?P<vkind>EMA|Raw)\):\s*(?P<vacc>[0-9.]+)%'
 )
 
-_READY_RE = re.compile(r'=== Phase (?P<pnum>[12]).*?Ready:\s*(?P<ready_model>.+?)\s*\(')
-_SKIP_RE = re.compile(r'\[Phase (?P<pnum>[12]) Skip\]\s*(?P<skip_model>.+?):')
+_READY_RE = re.compile(r'===\s*(?:Phase\s*(?P<pnum>[12]).*?Ready:|(?P<v5_run>v5_\S+)\s+Ready:)\s*(?P<ready_model>.+?)\s*(?:\(|$)')
+_SKIP_RE = re.compile(r'\[(?:Phase\s*(?P<pnum>[12])\s*)?Skip\]\s*(?P<skip_model>.+?):')
 _RESUME_LOAD_RE = re.compile(
-    r'\[Phase (?P<pnum>[12]) Resume\]\s*Loading\s+(?P<ckpt>\S+)\s+\((?P<size>[0-9.]+\s*GB)'
+    r'\[(?:Phase\s*(?P<pnum>[12])\s*)?Resume\]\s*Loading\s+(?P<ckpt>\S+)\s+\((?P<size>[0-9.]+\s*GB)'
 )
 _RESUME_STAGE_RE = re.compile(
     r'\[Phase (?P<pnum>[12]) Resume\]\s*(?P<res_model>[^:]+):\s*'
     r'Stage=(?P<stage>\w+),\s*Epoch\s*(?P<ep>\d+)/(?P<total_ep>\d+)'
 )
-_EVAL_HEADER_RE = re.compile(r'^\[(?P<label>(?:DINOv2|EVA-02|SigLIP|ConvNeXt)[^\]]*)\](?!\s*Epoch:?)')
+_EVAL_HEADER_RE = re.compile(r'^\[(?P<label>(?:DINOv3|DINOv2|EVA-02|SigLIP|ConvNeXt|v5_)[^\]]*)\](?!\s*Epoch:?)')
 _EVAL_LINE_RE = re.compile(
     r'^\s*(?P<view>Single-View|2-View TTA|8-View TTA)\s+(?P<split>Val|Test)\s+NLL\s*:\s*(?P<nll>[0-9.]+)\s*\|\s*'
     r'(?:Val|Test)\s+Acc:\s*(?P<acc>[0-9.]+)%'
@@ -76,6 +77,32 @@ _PHASE_LABELS = {
     'phase1_eval': 'Phase 1 Val / TTA 評価中',
     'phase2_train': 'Phase 2 全量学習中 (50k)',
     'test_eval': '最終 Test 評価中 (10,000枚)',
+    'stage0_init': 'Stage 0 初期化中',
+    'stage0_load_data': 'Stage 0 訓練データ読込中',
+    'stage0_eval': 'Stage 0 解像度 & TTA 検証中 (Test封印)',
+    'stage0_done': 'Stage 0 完了',
+    'stage1_init': 'Stage 1 初期化中',
+    'stage1_load_data': 'Stage 1 訓練データ読込中',
+    'stage1_train': 'Stage 1 単体レシピ検証中 (45k/5k)',
+    'stage1_done': 'Stage 1 完了',
+    'stage2_init': 'Stage 2 初期化中',
+    'stage2_load_data': 'Stage 2 訓練データ読込中',
+    'stage2_train': 'Stage 2 DINOv3 導入検証中 (45k/5k)',
+    'stage2_done': 'Stage 2 完了',
+    'stage3_init': 'Stage 3 初期化中',
+    'stage3_load_data': 'Stage 3 訓練データ読込中',
+    'stage3_cv': 'Stage 3 EVA-02 5-Fold CV 学習中',
+    'stage3_done': 'Stage 3 完了',
+    'stage4_init': 'Stage 4 初期化中',
+    'stage4_load_data': 'Stage 4 訓練データ読込中',
+    'stage4_train': 'Stage 4 異種モデル学習中',
+    'stage4_cv': 'Stage 4 5-Fold CV 学習中',
+    'stage4_val45k': 'Stage 4 Val整合用モデル学習中',
+    'stage4_full50k': 'Stage 4 50k全量学習中',
+    'stage4_optimize': 'Stage 4 Nested-CV 融合重み凍結中',
+    'stage4_done': 'Stage 4 完了 (融合凍結済)',
+    'stage5_init': 'Stage 5 初期化中',
+    'stage5_test_eval': 'Stage 5 公式Test 1回評価中',
     'done': '全工程完了',
 }
 
@@ -221,7 +248,8 @@ def parse_log_lines(log_lines: list[str] | str | None) -> dict[str, Any]:
         m_skip = _SKIP_RE.match(stripped)
         if m_skip:
             mkey, mshort = _canonical_model(m_skip.group('skip_model'))
-            res['phase_num'] = int(m_skip.group('pnum'))
+            if m_skip.group('pnum'):
+                res['phase_num'] = int(m_skip.group('pnum'))
             res['model'] = mshort
             res['model_key'] = mkey
             res['mode'] = 'skipped'
@@ -230,8 +258,9 @@ def parse_log_lines(log_lines: list[str] | str | None) -> dict[str, Any]:
 
         m_ready = _READY_RE.match(stripped)
         if m_ready:
-            mkey, mshort = _canonical_model(m_ready.group('ready_model'))
-            res['phase_num'] = int(m_ready.group('pnum'))
+            mkey, mshort = _canonical_model(m_ready.group('v5_run') or m_ready.group('ready_model'))
+            if m_ready.group('pnum'):
+                res['phase_num'] = int(m_ready.group('pnum'))
             res['model'] = mshort
             res['model_key'] = mkey
             res['step'] = None
@@ -246,7 +275,8 @@ def parse_log_lines(log_lines: list[str] | str | None) -> dict[str, Any]:
 
         m_rload = _RESUME_LOAD_RE.match(stripped)
         if m_rload:
-            res['phase_num'] = int(m_rload.group('pnum'))
+            if m_rload.group('pnum'):
+                res['phase_num'] = int(m_rload.group('pnum'))
             res['resume_ckpt'] = m_rload.group('ckpt')
             res['resume_size'] = m_rload.group('size')
             res['mode'] = 'loading_resume'
@@ -255,7 +285,8 @@ def parse_log_lines(log_lines: list[str] | str | None) -> dict[str, Any]:
         m_rstage = _RESUME_STAGE_RE.match(stripped)
         if m_rstage:
             mkey, mshort = _canonical_model(m_rstage.group('res_model'))
-            res['phase_num'] = int(m_rstage.group('pnum'))
+            if m_rstage.group('pnum'):
+                res['phase_num'] = int(m_rstage.group('pnum'))
             res['model'] = mshort
             res['model_key'] = mkey
             res['stage'] = m_rstage.group('stage').upper()
@@ -301,7 +332,11 @@ def parse_log_lines(log_lines: list[str] | str | None) -> dict[str, Any]:
             res['epoch'] = ep_i
             res['total_epochs'] = tot_i
             res['resolution_px'] = res_i
-            res['stage'] = m_done.group('tag') or ('50k' if '-50k' in raw_m else 'FT')
+            done_tag = m_done.group('tag')
+            if done_tag:
+                res['stage'] = done_tag
+            elif not (res.get('model') == mshort and res.get('epoch') == ep_i and res.get('stage')):
+                res['stage'] = '50k' if '-50k' in raw_m else 'FT'
             res['step'] = res['total_steps']
             res['step_pct'] = 100
             if m_done.group('time'):
@@ -481,8 +516,10 @@ def parse_live_telemetry(
     )
     latest_cmd = cmd_list[0] if cmd_list else None
     has_active_cmd = any(str(c.get('status')) in ('pending', 'running') for c in cmd_list)
+    recoverable_train_actions = ('start_phase1', 'start_phase2', 'retrain_models', 'run_stage0', 'run_stage1', 'run_stage2', 'run_stage3', 'run_stage4')
+    all_train_actions = (*recoverable_train_actions, 'run_stage5')
     last_train_cmd = next(
-        (c for c in cmd_list if c.get('action') in ('start_phase1', 'start_phase2', 'retrain_models')),
+        (c for c in cmd_list if c.get('action') in all_train_actions),
         None,
     )
 
@@ -511,11 +548,12 @@ def parse_live_telemetry(
         recovery_reason = '直近の学習ジョブが未完了のまま GPU プロセスが停止しています。'
 
     recommended_command: dict[str, Any] | None = None
-    if needs_recovery:
+    is_stage5_last = bool(last_train_cmd and last_train_cmd.get('action') == 'run_stage5')
+    if needs_recovery and not is_stage5_last:
         rec_action = (
             str(last_train_cmd.get('action'))
-            if last_train_cmd and last_train_cmd.get('action') in ('start_phase1', 'start_phase2', 'retrain_models')
-            else 'start_phase1'
+            if last_train_cmd and last_train_cmd.get('action') in recoverable_train_actions
+            else 'run_stage1'
         )
         if rec_action == 'retrain_models':
             # Re-queued recovery must preserve checkpoints instead of forcing full retrain
@@ -523,11 +561,14 @@ def parse_live_telemetry(
         last_params = (last_train_cmd.get('params') or {}) if last_train_cmd else {}
         models = last_params.get('models')
         if not isinstance(models, list) or not models:
-            models = ['dinov2', 'eva02', 'siglip2', 'convnext']
+            models = ['eva02', 'dinov3', 'siglip2', 'convnext'] if ts.get('version') == 'v5' else ['dinov2', 'eva02', 'siglip2', 'convnext']
         rec_params: dict[str, Any] = {
             'models': models,
             'force_retrain': False,
         }
+        for opt_k in ('folds', 'cv_models', 'unified_224', 'convnext_final_size', 'norm_mode', 'no_fold_perturb'):
+            if opt_k in last_params and last_params[opt_k] is not None:
+                rec_params[opt_k] = last_params[opt_k]
         rec_node = str(last_params.get('gpu_node') or '').strip()
         if rec_node and rec_node != 'auto':
             rec_params['gpu_node'] = rec_node
@@ -535,6 +576,8 @@ def parse_live_telemetry(
             'action': rec_action,
             'params': rec_params,
         }
+    elif needs_recovery and is_stage5_last:
+        recovery_reason = f'{recovery_reason} (Stage 5 は自動再実行を禁止しています。手動確認してください。)'
 
     cooldown_ok = (last_cmd_age_sec is None) or (last_cmd_age_sec >= int(recovery_cooldown_sec))
     can_auto_recover = bool(needs_recovery and (not has_active_cmd) and cooldown_ok and recommended_command is not None)
