@@ -799,11 +799,13 @@
             properties: {
               action: {
                 type: 'string',
-                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'switch_node', 'stop'],
+                enum: ['start_phase1', 'start_phase2', 'retrain_models', 'optimize_ensemble', 'pull_artifacts', 'switch_node', 'self_update', 'stop'],
               },
               models: { type: 'array', items: { type: 'string' } },
               force_retrain: { type: 'boolean' },
               gpu_node: { type: 'string' },
+              restart: { type: 'boolean' },
+              force_restart: { type: 'boolean' },
             },
             required: ['action'],
           },
@@ -812,6 +814,8 @@
             if (input.models !== undefined) payload.models = input.models;
             if (input.force_retrain !== undefined) payload.force_retrain = input.force_retrain;
             if (input.gpu_node !== undefined) payload.gpu_node = input.gpu_node;
+            if (input.restart !== undefined) payload.restart = input.restart;
+            if (input.force_restart !== undefined) payload.force_restart = input.force_restart;
             return sendCommand(input.action, payload, 'webmcp');
           },
         },
@@ -936,6 +940,24 @@
           return;
         }
         sendCommand('switch_node', { gpu_node: node }).catch((e) => showToast(e.message, 'err'));
+      });
+    }
+
+    if ($('btn-self-update')) {
+      $('btn-self-update').addEventListener('click', () => {
+        const st = state.lastStatus;
+        const isRunning = Boolean(
+          (st && st.telemetry && st.telemetry.health_state === 'RUNNING')
+          || (st && st.live_status && st.live_status.running)
+          || ($('hero-state-badge') && $('hero-state-badge').classList.contains('running'))
+        );
+        const msg = isRunning
+          ? 'cifar10-controller で git pull とデーモン自動再起動を実行しますか？\n※現在学習中のため、更新時に接続トンネルが一時切断されます。'
+          : 'cifar10-controller で git pull とデーモン自動再起動を実行しますか？';
+        if (!window.confirm(msg)) {
+          return;
+        }
+        sendCommand('self_update', { restart: true }).catch((e) => showToast(e.message, 'err'));
       });
     }
 

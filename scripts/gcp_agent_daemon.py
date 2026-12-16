@@ -26,6 +26,7 @@ import json
 import os
 import shutil
 import ssl
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -46,6 +47,22 @@ from app.store import ArtifactStore, normalize_gpu_node  # noqa: E402
 
 TRAIN_SCRIPT = REPO_ROOT / 'scripts' / 'train_cifar10_998.py'
 OPT_SCRIPT = REPO_ROOT / 'scripts' / 'optimize_ensemble.py'
+
+
+def _get_git_short_rev(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ['git', 'rev-parse', '--short', 'HEAD'],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return 'unknown'
 
 
 def _probe_jupyter_url(raw_url: str, insecure: bool = False, timeout: float = 10.0) -> bool:
@@ -204,6 +221,8 @@ print({jrr.REMOTE_EXEC_MARKER!r} + json.dumps({{'summary': obj}}, ensure_ascii=F
 class GcpAgentDaemon:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.repo_root = REPO_ROOT
+        self.daemon_commit = _get_git_short_rev(self.repo_root)
         self.env_path = Path(args.env_file)
         self.output_dir = Path(args.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -213,6 +232,67 @@ class GcpAgentDaemon:
         self.active_node: str = ''
         self._tunnel_probe_failures = 0
         self.last_status_sync = 0.0
+
+    def _exec_restart(self) -> None:
+        print('[Daemon] Restarting process in-place via os.execv...', flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self.close()
+        os.execv(sys.executable, [sys.executable, '-u', str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    def _run_self_update(self, params: dict[str, Any]) -> tuple[str, bool]:
+        before_rev = _get_git_short_rev(self.repo_root)
+        pull_env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        proc = subprocess.run(
+            ['git', 'pull', '--ff-only', 'origin', 'main'],
+            cwd=str(self.repo_root),
+            env=pull_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'git pull failed (rc={proc.returncode}): {err_msg}')
+
+        after_rev = _get_git_short_rev(self.repo_root)
+        check_files = [
+            str(self.repo_root / rel)
+            for rel in (
+                'scripts/gcp_agent_daemon.py',
+                'scripts/run_with_gpussh.py',
+                'scripts/jupyter_remote_runner.py',
+                'scripts/optimize_ensemble.py',
+            )
+            if (self.repo_root / rel).is_file()
+        ]
+        if check_files:
+            cp = subprocess.run(
+                [sys.executable, '-m', 'py_compile', *check_files],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if cp.returncode != 0:
+                cp_msg = (cp.stderr or cp.stdout).strip()[:400]
+                raise RuntimeError(f'Syntax check failed after pull (skipping restart): {cp_msg}')
+
+        self.daemon_commit = after_rev
+        allow_restart = bool(params.get('restart', True)) and (not self.args.once)
+        force_restart = bool(params.get('force_restart', False))
+        changed = (before_rev != after_rev)
+        should_restart = allow_restart and (changed or force_restart)
+
+        if should_restart and changed:
+            msg = f'updated {before_rev} -> {after_rev}; restarting daemon'
+        elif should_restart:
+            msg = f'restarting daemon at {after_rev} (forced)'
+        elif changed:
+            msg = f'updated {before_rev} -> {after_rev} (no restart)'
+        else:
+            msg = f'already up-to-date ({after_rev})'
+        return msg, should_restart
 
     def close(self) -> None:
         if self.tunnel is not None:
@@ -343,6 +423,7 @@ class GcpAgentDaemon:
             st = jrr.fetch_remote_status(client, self.args.remote_work_dir, log_lines=30)
             st['gpu_node'] = self.active_node or rwg._get_env_active_node(self.env_path) or None
             st['configured_gpu_node'] = self.resolve_target_node()
+            st['daemon_commit'] = self.daemon_commit
             self.store.write_json('live_status.json', st)
             ts = st.get('train_status')
             if isinstance(ts, dict):
@@ -375,6 +456,15 @@ class GcpAgentDaemon:
                 cmd['status'] = 'completed'
                 cmd['result'] = json.dumps(cfg, ensure_ascii=False)
                 self.store.update_command(cmd)
+                return
+
+            if action == 'self_update':
+                msg, should_restart = self._run_self_update(params)
+                cmd['status'] = 'completed'
+                cmd['result'] = msg
+                self.store.update_command(cmd)
+                if should_restart:
+                    self._exec_restart()
                 return
 
             if action == 'switch_node':
@@ -646,7 +736,8 @@ class GcpAgentDaemon:
     def run(self) -> int:
         print(
             f'[Daemon] Starting CIFAR-10 GCP Agent Daemon | store={self.store.mode} '
-            f'({self.store.bucket_name or self.store.base_prefix}) | manage_tunnel={self.args.manage_tunnel} | node={self.args.node}',
+            f'({self.store.bucket_name or self.store.base_prefix}) | manage_tunnel={self.args.manage_tunnel} '
+            f'| node={self.args.node} | commit={self.daemon_commit}',
             flush=True,
         )
         try:

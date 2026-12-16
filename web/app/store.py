@@ -54,6 +54,7 @@ ALLOWED_COMMAND_ACTIONS = frozenset({
     'run_analysis',
     'pull_artifacts',
     'switch_node',
+    'self_update',
     'stop',
 })
 

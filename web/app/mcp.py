@@ -73,7 +73,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         'description': (
             'Queue a remote command for the GCP controller daemon to execute on gpu.aimpast.com. '
             'Supports start_phase1, start_phase2, retrain_models, optimize_ensemble, '
-            'run_analysis, pull_artifacts, switch_node, and stop.'
+            'run_analysis, pull_artifacts, switch_node, self_update, and stop.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -106,6 +106,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 'max_weight': {
                     'type': 'number',
                     'description': 'Maximum per-model weight for optimize_ensemble (default 0.55).',
+                },
+                'restart': {
+                    'type': 'boolean',
+                    'description': 'If true, restart daemon in-place after self_update (default true).',
+                },
+                'force_restart': {
+                    'type': 'boolean',
+                    'description': 'If true, restart daemon during self_update even when already up-to-date.',
                 },
             },
             'required': ['action'],
@@ -286,6 +294,10 @@ def _execute_tool(name: str, args: dict[str, Any], store: ArtifactStore) -> dict
             params['max_weight'] = max_w
         if 'min_weight' in params and 'max_weight' in params and params['min_weight'] > params['max_weight']:
             return _err_result('min_weight cannot exceed max_weight')
+        if 'restart' in args and args['restart'] is not None:
+            params['restart'] = bool(args['restart'])
+        if 'force_restart' in args and args['force_restart'] is not None:
+            params['force_restart'] = bool(args['force_restart'])
         try:
             cmd = store.enqueue_command(action=action, params=params, source='mcp')
         except ValueError as exc:
