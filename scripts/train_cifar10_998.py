@@ -48,7 +48,21 @@ if hasattr(sys.stderr, 'reconfigure'):
     except Exception:
         pass
 
-os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+def _is_wsl2() -> bool:
+    if os.environ.get('WSL_DISTRO_NAME'):
+        return True
+    try:
+        with open('/proc/version', 'r', encoding='utf-8', errors='ignore') as f:
+            ver = f.read().lower()
+        return ('microsoft' in ver) or ('wsl' in ver)
+    except OSError:
+        return False
+
+
+if _is_wsl2():
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'max_split_size_mb:128')
+else:
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 
 def _configure_cache_dirs(work_dir: str | None) -> None:
@@ -285,6 +299,7 @@ def set_seed(seed: int = SEED) -> None:
 # ==============================================================================
 
 _OOM_SAFE_MB_CACHE: dict[tuple[str, int], int] = {}
+_OOM_SAFE_GC_CACHE: dict[tuple[str, int], bool] = {}
 _OOM_SAFE_EVAL_BS_CACHE: dict[int, int] = {}
 
 
@@ -293,8 +308,11 @@ class _RecoverableOOMError(RuntimeError):
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
-    oom_cls = getattr(torch.cuda, 'OutOfMemoryError', RuntimeError)
-    return isinstance(exc, oom_cls) or ('out of memory' in str(exc).lower())
+    oom_cls = getattr(torch.cuda, 'OutOfMemoryError', None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ('out of memory', 'cuda_error_out_of_memory', 'cumemsetaccess'))
 
 
 def _resolve_model_profile(is_heavy_400m: bool = False, model_profile: str | None = None) -> str:
@@ -305,11 +323,13 @@ def _resolve_model_profile(is_heavy_400m: bool = False, model_profile: str | Non
 
 def should_use_grad_ckpt(image_size: int = TRAIN_IMAGE_SIZE, is_heavy_400m: bool = False, model_profile: str | None = None) -> bool:
     profile = _resolve_model_profile(is_heavy_400m=is_heavy_400m, model_profile=model_profile)
+    if _OOM_SAFE_GC_CACHE.get((str(profile), int(image_size))):
+        return True
     if vram_gb >= 70:  # H100 (80 GB) / G4 (96 GB)
         return bool(image_size >= 336 and profile == 'vit_400m')
     if vram_gb >= 35:  # A100 (40 GB)
         return bool(image_size >= 336 and profile != 'cnn')
-    if vram_gb >= 23.0:  # RTX 3090 / 4090 (24 GB)
+    if vram_gb >= 23.0:  # RTX 3090 / 4090 (24 GB, ~21-22 GB usable on WSL2)
         if profile == 'cnn':
             return False
         if image_size < 336:
@@ -328,15 +348,17 @@ def get_micro_batch_size(image_size: int = TRAIN_IMAGE_SIZE, is_heavy_400m: bool
         if image_size >= 336:
             return 16 if profile == 'vit_400m' else 32
         return 32 if profile in ('vit_400m', 'vit_300m_swiglu') else 64
-    elif vram_gb >= 23.0:  # RTX 3090 / 4090 (24 GB)
+    elif vram_gb >= 23.0:  # RTX 3090 / 4090 (24 GB, safe for WSL2 + lazy AdamW states)
         if image_size >= 336:
             if profile in ('cnn', 'vit_400m'):
-                return 32
-            return 64
+                return 16
+            return 32
         if profile == 'cnn':
-            return 128
-        if profile in ('vit_300m', 'vit_300m_swiglu', 'vit_400m'):
             return 64
+        if profile == 'vit_400m':
+            return 16
+        if profile in ('vit_300m', 'vit_300m_swiglu'):
+            return 32
         return 32
     elif vram_gb >= 20.0:
         return 16 if image_size >= 336 else 32
@@ -351,7 +373,7 @@ def get_lp_batch_size(image_size: int = TRAIN_IMAGE_SIZE, is_heavy_400m: bool = 
     if vram_gb >= 35:
         return 128
     if vram_gb >= 23.0:
-        return 128
+        return 64 if image_size >= 336 else 128
     if vram_gb >= 20.0:
         return 64
     return get_micro_batch_size(image_size, is_heavy_400m=is_heavy_400m, model_profile=profile)
@@ -361,7 +383,7 @@ def get_eval_batch_size(image_size: int = FINAL_IMAGE_SIZE) -> int:
     if vram_gb >= 35:
         return 250 if image_size >= 336 else 500
     if vram_gb >= 23.0:
-        return 200 if image_size >= 336 else 500
+        return 128 if image_size >= 336 else 256
     if vram_gb >= 20.0:
         return 50 if image_size >= 336 else 100
     return 25 if image_size >= 336 else 50
@@ -1447,9 +1469,10 @@ def mixup_criterion(criterion, pred, y_a, y_b, lam):
 
 
 def count_total_opt_steps(n_samples: int, epochs: int, micro_batch_size: int) -> int:
-    grad_accum = max(1, EFFECTIVE_BATCH_SIZE // micro_batch_size)
-    num_batches = math.ceil(n_samples / micro_batch_size)
-    steps_per_epoch = math.ceil(num_batches / grad_accum)
+    mb = max(1, int(micro_batch_size))
+    grad_accum = max(1, EFFECTIVE_BATCH_SIZE // mb)
+    eff_bs = max(1, mb * grad_accum)
+    steps_per_epoch = math.ceil(n_samples / eff_bs)
     return steps_per_epoch * epochs
 
 
@@ -1472,104 +1495,160 @@ def train_epoch_gpu(model, X_data, Y_data, batch_size, image_size, optimizer, cr
                     scheduler=None, grad_accum=1, ema=None, mixup_alpha=0.2, cutmix_alpha=1.0,
                     switch_prob=0.5, jitter_prob=0.5, erase_prob=0.25,
                     use_amp=True, amp_dtype=torch.bfloat16, max_grad_norm=1.0,
-                    keep_eval_backbone=False, desc='Train', forward_fn=None):
+                    keep_eval_backbone=False, desc='Train', forward_fn=None,
+                    cache_key=None, initial_grad_ckpt: bool = False, return_stats: bool = False):
     if keep_eval_backbone:
         _set_lp_train_mode(model)
     else:
         model.train()
     call_model = model if forward_fn is None else forward_fn
-    n = X_data.size(0)
+    n = int(X_data.size(0))
+    cur_mb = max(1, int(batch_size))
+    eff_bs = max(1, cur_mb * max(1, int(grad_accum)))
+    gc_enabled = bool(initial_grad_ckpt)
+
+    if n <= 0:
+        if return_stats:
+            return 0.0, 0.0, cur_mb, max(1, math.ceil(eff_bs / cur_mb)), gc_enabled
+        return 0.0, 0.0
+
     perm = torch.randperm(n, device=X_data.device)
-    num_batches = math.ceil(n / batch_size)
+    num_groups = math.ceil(n / eff_bs)
     total_loss = torch.zeros((), device=X_data.device, dtype=torch.float32)
     total_acc = torch.zeros((), device=X_data.device, dtype=torch.float32)
+    total_samples = 0
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     scaler_enabled = scaler.is_enabled()
     optimizer.zero_grad(set_to_none=True)
 
-    batch_starts = range(0, n, batch_size)
+    group_starts = range(0, n, eff_bs)
     use_bar = (not ARGS.no_tqdm) and sys.stdout.isatty()
-    iterator = tqdm(batch_starts, total=num_batches, desc=desc, leave=False, mininterval=5.0) if use_bar else batch_starts
-    log_interval = max(1, num_batches // 8)
+    iterator = tqdm(group_starts, total=num_groups, desc=desc, leave=False, mininterval=5.0) if use_bar else group_starts
+    log_interval = max(1, num_groups // 8)
 
-    any_opt_step_done = False
-    x = x_mixed = x_in = y_pred = loss = acc = None
-    try:
-        for step_idx, start in enumerate(iterator):
-            idx = perm[start:start + batch_size]
-            x = augment_and_resize_batch(
-                X_data[idx], image_size=image_size, jitter_prob=jitter_prob, erase_prob=erase_prob
-            )
-            y = Y_data[idx]
-
-            if mixup_alpha > 0 or cutmix_alpha > 0:
-                x_mixed, y_a, y_b, lam = mixup_cutmix_data(
-                    x, y, mixup_alpha=mixup_alpha, cutmix_alpha=cutmix_alpha, switch_prob=switch_prob
+    def _run_group_microbatches(group_idx_tensor, mb: int):
+        group_len = int(group_idx_tensor.size(0))
+        g_loss = torch.zeros((), device=X_data.device, dtype=torch.float32)
+        g_acc = torch.zeros((), device=X_data.device, dtype=torch.float32)
+        for sub_start in range(0, group_len, mb):
+            idx = group_idx_tensor[sub_start:sub_start + mb]
+            sub_len = int(idx.size(0))
+            x = x_mixed = x_in = y_pred = loss = acc = scaled_loss = None
+            try:
+                x = augment_and_resize_batch(
+                    X_data[idx], image_size=image_size, jitter_prob=jitter_prob, erase_prob=erase_prob
                 )
-                x_in = _format_input_for_model(model, x_mixed)
-                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
-                    y_pred = call_model(x_in)
-                    loss = mixup_criterion(criterion, y_pred, y_a, y_b, lam)
-                acc = lam * calculate_accuracy(y_pred, y_a) + (1.0 - lam) * calculate_accuracy(y_pred, y_b)
-            else:
-                x_in = _format_input_for_model(model, x)
-                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
-                    y_pred = call_model(x_in)
-                    loss = criterion(y_pred, y)
-                acc = calculate_accuracy(y_pred, y)
+                y = Y_data[idx]
 
-            accum_group_start = (step_idx // grad_accum) * grad_accum
-            accum_group_len = min(grad_accum, num_batches - accum_group_start)
-            scaled_loss = loss / accum_group_len
-            if scaler_enabled:
-                scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            if (step_idx + 1) % grad_accum == 0 or (step_idx + 1) == num_batches:
-                if scaler_enabled:
-                    scaler.unscale_(optimizer)
-                    if max_grad_norm is not None and trainable_params:
-                        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                    scale_before = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad(set_to_none=True)
-                    step_applied = (scaler.get_scale() >= scale_before)
+                if mixup_alpha > 0 or cutmix_alpha > 0:
+                    x_mixed, y_a, y_b, lam = mixup_cutmix_data(
+                        x, y, mixup_alpha=mixup_alpha, cutmix_alpha=cutmix_alpha, switch_prob=switch_prob
+                    )
+                    x_in = _format_input_for_model(model, x_mixed)
+                    with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                        y_pred = call_model(x_in)
+                        loss = mixup_criterion(criterion, y_pred, y_a, y_b, lam)
+                    acc = lam * calculate_accuracy(y_pred, y_a) + (1.0 - lam) * calculate_accuracy(y_pred, y_b)
                 else:
-                    if max_grad_norm is not None and trainable_params:
-                        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    step_applied = True
-                if step_applied:
-                    any_opt_step_done = True
-                    if scheduler is not None:
-                        scheduler.step()
-                    if ema is not None:
-                        ema.update(model)
+                    x_in = _format_input_for_model(model, x)
+                    with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                        y_pred = call_model(x_in)
+                        loss = criterion(y_pred, y)
+                    acc = calculate_accuracy(y_pred, y)
 
-            total_loss += loss.detach().float()
-            total_acc += acc.detach().float()
-            if use_bar and hasattr(iterator, 'set_postfix') and ((step_idx + 1) % 50 == 0 or (step_idx + 1) == num_batches):
-                avg_l = (total_loss / (step_idx + 1)).item()
-                avg_a = (total_acc / (step_idx + 1)).item() * 100.0
-                iterator.set_postfix(loss=f'{avg_l:.3f}', acc=f'{avg_a:.2f}%')
-            elif (not use_bar) and ((step_idx + 1) % log_interval == 0 or (step_idx + 1) == num_batches):
-                avg_l = (total_loss / (step_idx + 1)).item()
-                avg_a = (total_acc / (step_idx + 1)).item() * 100.0
-                pct = (step_idx + 1) * 100.0 / num_batches
-                print(f'  [{desc}] {step_idx + 1}/{num_batches} ({pct:.0f}%) | loss={avg_l:.3f} | acc={avg_a:.2f}%', flush=True)
-    except Exception as exc:
-        if _is_cuda_oom(exc) and (not any_opt_step_done):
+                scaled_loss = loss * (float(sub_len) / float(group_len))
+                if scaler_enabled:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                g_loss = g_loss + loss.detach().float() * sub_len
+                g_acc = g_acc + acc.detach().float() * sub_len
+            finally:
+                del x, x_mixed, x_in, y_pred, loss, acc, scaled_loss
+        return g_loss, g_acc, group_len
+
+    for group_idx, group_start in enumerate(iterator):
+        group_indices = perm[group_start:group_start + eff_bs]
+        while True:
             optimizer.zero_grad(set_to_none=True)
-            raise _RecoverableOOMError(str(exc)) from exc
-        raise
-    finally:
-        del x, x_mixed, x_in, y_pred, loss, acc
+            try:
+                g_loss, g_acc, g_count = _run_group_microbatches(group_indices, cur_mb)
+                break
+            except Exception as exc:
+                if not _is_cuda_oom(exc):
+                    raise
+                err_msg = str(exc)
+                exc.__traceback__ = None
+                optimizer.zero_grad(set_to_none=True)
+                clear_cuda_memory()
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats(device)
+                if cur_mb > 8:
+                    next_mb = max(8, cur_mb // 2)
+                    if cache_key is not None:
+                        _OOM_SAFE_MB_CACHE[cache_key] = next_mb
+                    print(
+                        f'[Auto-Backoff] CUDA OOM at {desc} group {group_idx + 1}/{num_groups} '
+                        f'(mb={cur_mb} -> {next_mb}); retrying group...',
+                        flush=True,
+                    )
+                    cur_mb = next_mb
+                    continue
+                if (not gc_enabled) and (not keep_eval_backbone) and hasattr(model, 'set_grad_checkpointing'):
+                    model.set_grad_checkpointing(True)
+                    gc_enabled = True
+                    call_model = model
+                    if cache_key is not None:
+                        _OOM_SAFE_GC_CACHE[cache_key] = True
+                    print(
+                        f'[Auto-Backoff] CUDA OOM at {desc} group {group_idx + 1}/{num_groups} '
+                        f'(mb={cur_mb}); enabling gradient checkpointing and retrying group...',
+                        flush=True,
+                    )
+                    continue
+                raise RuntimeError(f'CUDA OOM even at minimum mb={cur_mb}, grad_ckpt={gc_enabled}: {err_msg}') from None
 
-    return (total_loss / num_batches).item(), (total_acc / num_batches).item()
+        if scaler_enabled:
+            scaler.unscale_(optimizer)
+            if max_grad_norm is not None and trainable_params:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+            scale_before = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            step_applied = (scaler.get_scale() >= scale_before)
+        else:
+            if max_grad_norm is not None and trainable_params:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            step_applied = True
+        if step_applied:
+            if scheduler is not None:
+                scheduler.step()
+            if ema is not None:
+                ema.update(model)
+
+        total_loss = total_loss + g_loss
+        total_acc = total_acc + g_acc
+        total_samples += g_count
+        if use_bar and hasattr(iterator, 'set_postfix') and ((group_idx + 1) % 20 == 0 or (group_idx + 1) == num_groups):
+            avg_l = (total_loss / max(1, total_samples)).item()
+            avg_a = (total_acc / max(1, total_samples)).item() * 100.0
+            iterator.set_postfix(loss=f'{avg_l:.3f}', acc=f'{avg_a:.2f}%')
+        elif (not use_bar) and ((group_idx + 1) % log_interval == 0 or (group_idx + 1) == num_groups):
+            avg_l = (total_loss / max(1, total_samples)).item()
+            avg_a = (total_acc / max(1, total_samples)).item() * 100.0
+            pct = (group_idx + 1) * 100.0 / num_groups
+            print(f'  [{desc}] {group_idx + 1}/{num_groups} ({pct:.0f}%) | loss={avg_l:.3f} | acc={avg_a:.2f}%', flush=True)
+
+    avg_loss = (total_loss / max(1, total_samples)).item()
+    avg_acc = (total_acc / max(1, total_samples)).item()
+    if return_stats:
+        return avg_loss, avg_acc, cur_mb, max(1, math.ceil(eff_bs / cur_mb)), gc_enabled
+    return avg_loss, avg_acc
 
 
 def run_train_epoch_oom_safe(
@@ -1578,30 +1657,22 @@ def run_train_epoch_oom_safe(
 ):
     cache_key = (str(model_profile), int(image_size))
     cur_mb = min(int(batch_size), int(_OOM_SAFE_MB_CACHE.get(cache_key, batch_size)))
-    while True:
-        cur_ga = max(1, EFFECTIVE_BATCH_SIZE // cur_mb)
-        loop_kwargs = dict(kwargs)
-        loop_kwargs['grad_accum'] = cur_ga
-        try:
-            avg_loss, avg_acc = train_epoch_gpu(
-                model, X_data, Y_data, cur_mb, image_size, optimizer, criterion, scaler,
-                **loop_kwargs
-            )
-            return avg_loss, avg_acc, cur_mb, cur_ga
-        except _RecoverableOOMError as exc:
-            if cur_mb <= 8:
-                raise RuntimeError(f'CUDA OOM even at minimum micro-batch size {cur_mb}: {exc}') from exc
-            next_mb = max(8, cur_mb // 2)
-            _OOM_SAFE_MB_CACHE[cache_key] = next_mb
-            print(
-                f'[Auto-Backoff] CUDA OOM at profile={model_profile}, {image_size}px, mb={cur_mb}; '
-                f'retrying with mb={next_mb} (grad_accum={max(1, EFFECTIVE_BATCH_SIZE // next_mb)})',
-                flush=True,
-            )
-            clear_cuda_memory()
-            if torch.cuda.is_available():
-                torch.cuda.reset_peak_memory_stats(device)
-            cur_mb = next_mb
+    cur_ga = max(1, EFFECTIVE_BATCH_SIZE // cur_mb)
+    init_gc = bool(kwargs.pop('initial_grad_ckpt', False))
+    keep_eval_backbone = bool(kwargs.get('keep_eval_backbone', False))
+    if _OOM_SAFE_GC_CACHE.get(cache_key) and (not keep_eval_backbone) and hasattr(model, 'set_grad_checkpointing'):
+        model.set_grad_checkpointing(True)
+        init_gc = True
+
+    loop_kwargs = dict(kwargs)
+    loop_kwargs['grad_accum'] = cur_ga
+    loop_kwargs['cache_key'] = cache_key
+    loop_kwargs['initial_grad_ckpt'] = init_gc
+    loop_kwargs['return_stats'] = True
+    return train_epoch_gpu(
+        model, X_data, Y_data, cur_mb, image_size, optimizer, criterion, scaler,
+        **loop_kwargs
+    )
 
 
 def _run_eval_oom_safe(fn, initial_bs: int, image_size: int):
@@ -1994,12 +2065,13 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
             )
             lp_scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
-            train_loss, train_acc, lp_mb, lp_ga = run_train_epoch_oom_safe(
+            train_loss, train_acc, lp_mb, lp_ga, _ = run_train_epoch_oom_safe(
                 model, X_train, Y_train, lp_mb, TRAIN_IMAGE_SIZE, lp_optimizer,
                 criterion, lp_scaler, model_profile=f'{model_profile}_lp',
                 scheduler=lp_scheduler, ema=None,
                 mixup_alpha=0.0, cutmix_alpha=0.0, jitter_prob=0.3, erase_prob=0.0,
                 use_amp=use_amp, amp_dtype=amp_dtype, keep_eval_backbone=True,
+                initial_grad_ckpt=False,
                 desc=f"{spec['short_name']} Ep 1/{total_ep_display} LP ({TRAIN_IMAGE_SIZE}px)"
             )
             valid_loss, valid_acc, logit_std = evaluate_gpu(
@@ -2095,7 +2167,7 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
                     model.set_grad_checkpointing(ep_gc)
                 ep_mb = get_micro_batch_size(ep_img_size, is_heavy_400m=spec['is_heavy_400m'], model_profile=model_profile)
 
-                train_loss, train_acc, actual_mb, actual_ga = run_train_epoch_oom_safe(
+                train_loss, train_acc, actual_mb, actual_ga, actual_gc = run_train_epoch_oom_safe(
                     model, X_train, Y_train, ep_mb, ep_img_size, optimizer,
                     clean_criterion if in_cooldown else criterion, scaler,
                     model_profile=model_profile,
@@ -2105,6 +2177,7 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
                     jitter_prob=0.0 if in_cooldown else 0.5,
                     erase_prob=0.0 if in_cooldown else 0.25,
                     use_amp=use_amp, amp_dtype=amp_dtype, keep_eval_backbone=False,
+                    initial_grad_ckpt=ep_gc,
                     desc=f"{spec['short_name']} Ep {ep_num}/{total_ep_display} ({ep_img_size}px)",
                     forward_fn=forward_model,
                 )
@@ -2151,7 +2224,7 @@ def train_val_model(spec, data, tracker: StatusTracker, ft_epochs: int, cooldown
                 tag = f' [Cooldown{" HiRes" if ep_img_size >= 336 else ""}]' if in_cooldown else ''
                 vram_msg = f' | Peak VRAM: {torch.cuda.max_memory_allocated(device)/(1024**3):.1f} GB' if device.type == 'cuda' else ''
                 print(
-                    f"[{spec['short_name']}] Epoch: {ep_num:02}/{total_ep_display} [{ep_img_size}px, mb={actual_mb}x{actual_ga}, gc={ep_gc}]{tag} "
+                    f"[{spec['short_name']}] Epoch: {ep_num:02}/{total_ep_display} [{ep_img_size}px, mb={actual_mb}x{actual_ga}, gc={actual_gc}]{tag} "
                     f"| Time: {ep_mins}m {ep_secs}s ({ckpt_note}){vram_msg}",
                     flush=True,
                 )
@@ -2303,12 +2376,13 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
             )
             lp_scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
-            train_loss, train_acc, lp_mb, lp_ga = run_train_epoch_oom_safe(
+            train_loss, train_acc, lp_mb, lp_ga, _ = run_train_epoch_oom_safe(
                 model, X_full, Y_full, lp_mb, TRAIN_IMAGE_SIZE, lp_optimizer,
                 criterion, lp_scaler, model_profile=f'{model_profile}_lp',
                 scheduler=lp_scheduler, ema=None,
                 mixup_alpha=0.0, cutmix_alpha=0.0, jitter_prob=0.3, erase_prob=0.0,
                 use_amp=use_amp, amp_dtype=amp_dtype, keep_eval_backbone=True,
+                initial_grad_ckpt=False,
                 desc=f"{spec['short_name']}-50k Ep 1/{total_ep_display} LP ({TRAIN_IMAGE_SIZE}px)"
             )
 
@@ -2381,7 +2455,7 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
                     model.set_grad_checkpointing(ep_gc)
                 ep_mb = get_micro_batch_size(ep_img_size, is_heavy_400m=spec['is_heavy_400m'], model_profile=model_profile)
 
-                train_loss, train_acc, actual_mb, actual_ga = run_train_epoch_oom_safe(
+                train_loss, train_acc, actual_mb, actual_ga, actual_gc = run_train_epoch_oom_safe(
                     model, X_full, Y_full, ep_mb, ep_img_size, optimizer,
                     clean_criterion if in_cooldown else criterion, scaler,
                     model_profile=model_profile,
@@ -2391,6 +2465,7 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
                     jitter_prob=0.0 if in_cooldown else 0.5,
                     erase_prob=0.0 if in_cooldown else 0.25,
                     use_amp=use_amp, amp_dtype=amp_dtype, keep_eval_backbone=False,
+                    initial_grad_ckpt=ep_gc,
                     desc=f"{spec['short_name']}-50k Ep {ep_num}/{total_ep_display} ({ep_img_size}px)",
                     forward_fn=forward_model,
                 )
@@ -2416,7 +2491,7 @@ def train_full_dataset(spec, data, tracker: StatusTracker, ft_epochs: int, coold
                 tag = f' [Cooldown{" HiRes" if ep_img_size >= 336 else ""}]' if in_cooldown else ''
                 vram_msg = f' | Peak VRAM: {torch.cuda.max_memory_allocated(device)/(1024**3):.1f} GB' if device.type == 'cuda' else ''
                 print(
-                    f"[{spec['short_name']}-50k] Epoch {ep_num:02}/{total_ep_display} [{ep_img_size}px, mb={actual_mb}x{actual_ga}, gc={ep_gc}]{tag} "
+                    f"[{spec['short_name']}-50k] Epoch {ep_num:02}/{total_ep_display} [{ep_img_size}px, mb={actual_mb}x{actual_ga}, gc={actual_gc}]{tag} "
                     f"({ep_mins}m {ep_secs}s, {ckpt_note}) | Train Loss: {train_loss:.3f} | Train Acc: {train_acc*100:.2f}%{vram_msg}",
                     flush=True,
                 )
@@ -2462,7 +2537,8 @@ def main() -> None:
 
     print(f"PyTorch: {torch.__version__} | timm: {timm.__version__} | HF_HOME: {os.environ.get('HF_HOME', 'default')}", flush=True)
     print(
-        f'GPU: {gpu_name} (VRAM: {vram_gb:.1f} GB) | AMP: {use_amp} ({amp_dtype}) | '
+        f'GPU: {gpu_name} (VRAM: {vram_gb:.1f} GB) | AMP: {use_amp} ({amp_dtype}) | WSL2: {_is_wsl2()} | '
+        f"AllocConf: {os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')} | "
         f"GradCkpt(224/336-ViT/336-CNN): {should_use_grad_ckpt(224, model_profile='vit_300m')}/"
         f"{should_use_grad_ckpt(336, model_profile='vit_300m')}/"
         f"{should_use_grad_ckpt(336, model_profile='cnn')}",
