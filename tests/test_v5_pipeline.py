@@ -596,6 +596,12 @@ class TestTrainScriptV5Invariants(unittest.TestCase):
         s5_src = self._node_src(self.defs['run_stage5'])
         self.assertIn('ARGS.confirm_final_test', s5_src)
 
+    def test_remote_runner_forwards_hf_token(self) -> None:
+        runner_src = (SCRIPTS_DIR / 'jupyter_remote_runner.py').read_text(encoding='utf-8')
+        self.assertIn("os.environ.get('HF_TOKEN')", runner_src)
+        self.assertIn("env['HF_TOKEN'] = _hf_tok", runner_src)
+        self.assertIn("env['HUGGING_FACE_HUB_TOKEN'] = _hf_tok", runner_src)
+
 
 if __name__ == '__main__':
     unittest.main()

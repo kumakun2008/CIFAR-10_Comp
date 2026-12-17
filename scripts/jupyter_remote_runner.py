@@ -569,6 +569,12 @@ def start_remote_training(client: JupyterRemoteClient, args: argparse.Namespace)
         if getattr(args, 'gcs_sync_weights', False):
             extra_cli.append('--gcs-sync-weights')
 
+    hf_token = (
+        os.environ.get('HF_TOKEN')
+        or os.environ.get('HUGGING_FACE_HUB_TOKEN')
+        or ''
+    ).strip()
+
     code = f"""
 import json, os, subprocess, sys, time
 work_dir = {_remote_work_dir_expr(args.remote_work_dir)}
@@ -611,6 +617,10 @@ else:
 
     env = dict(os.environ)
     env['PYTHONUNBUFFERED'] = '1'
+    _hf_tok = {hf_token!r}
+    if _hf_tok:
+        env['HF_TOKEN'] = _hf_tok
+        env['HUGGING_FACE_HUB_TOKEN'] = _hf_tok
     with open(log_path, 'a', encoding='utf-8') as log_f:
         log_f.write('\\n' + '=' * 72 + '\\n')
         log_f.write(f'[Runner Launch] {{time.strftime("%Y-%m-%d %H:%M:%S")}} CMD: ' + ' '.join(cmd) + '\\n')
